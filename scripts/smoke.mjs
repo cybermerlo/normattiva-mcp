@@ -21,6 +21,12 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const PAUSA_MS = 400; // gentilezza verso l'API pubblica
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Vigenza (vedi la sezione VIGENZA di src/index.ts): con data_vigenza il testo
+// deve essere quello vigente alla data oppure, se Normattiva non lo restituisce,
+// portare l'avviso esplicito. Mai il testo di oggi spacciato per storico, come
+// fino alla 1.5.0 (le tre richieste qui sotto lo mostravano il 16/11/2026).
+const AVVISO = (t) => t.includes("TESTO NON VIGENTE ALLA DATA RICHIESTA") || t.includes("VIGENZA NON VERIFICATA");
+
 const CASI = [
   {
     nome: "corpi_normativi (filtro 'civile')",
@@ -33,6 +39,42 @@ const CASI = [
     tool: "dettaglio_atto",
     args: { nome_codice: "codice civile", articolo: 2043 },
     attendi: (t) => t.toLowerCase().includes("risarcire il danno"),
+  },
+  {
+    // Senza le date di vigenza dichiarate da Normattiva il server non può più
+    // verificare la versione restituita: se spariscono, va saputo subito.
+    nome: "vigenza: Normattiva dichiara la versione (art. 2043 c.c.)",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "codice civile", articolo: 2043 },
+    attendi: (t) => /Testo vigente oggi: versione in vigore dal \d\d\/\d\d\/\d{4}/.test(t),
+  },
+  {
+    // D.Lgs. 139/2024 (GU 02/10/2024, effetto dal 01/01/2025): il comma 1 è
+    // abrogato e c'è un comma 4-bis nuovo. Al 2024-01-02 non deve comparire.
+    nome: "vigenza: TUS art. 48 al 2024-01-02 senza il D.Lgs. 139/2024",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "testo unico successioni", articolo: 48, data_vigenza: "2024-01-02" },
+    attendi: (t) => AVVISO(t) || (!t.includes("18 SETTEMBRE 2024") && t.includes("Testo vigente al 02/01/2024") && t.includes("Gli ufficiali dello stato civile devono trasmettere")),
+  },
+  {
+    nome: "vigenza: D.P.R. 131/1986 art. 48 al 2024-01-02 senza il D.Lgs. 139/2024",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "dpr 131", articolo: 48, data_vigenza: "2024-01-02" },
+    attendi: (t) => AVVISO(t) || (!t.includes("secondo quanto previsto dal medesimo articolo 46") && t.includes("Testo vigente al 02/01/2024")),
+  },
+  {
+    // Riforma Cartabia (D.Lgs. 10 ottobre 2022, n. 149): al 2022-01-01 i termini erano di novanta giorni.
+    nome: "vigenza: c.p.c. art. 163-bis al 2022-01-01, prima della Cartabia",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "c.p.c.", articolo: 163, estensione: "bis", data_vigenza: "2022-01-01" },
+    attendi: (t) => AVVISO(t) || (!t.includes("10 OTTOBRE 2022") && t.includes("novanta giorni") && t.includes("Testo vigente al 01/01/2022")),
+  },
+  {
+    // Art. 183-bis c.p.c. introdotto nel 2014: al 2000 Normattiva risponde «NON ANCORA ESISTENTE O VIGENTE».
+    nome: "vigenza: articolo non ancora in vigore alla data (c.p.c. 183-bis al 2000)",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "c.p.c.", articolo: 183, estensione: "bis", data_vigenza: "2000-01-01" },
+    attendi: (t) => AVVISO(t) || t.includes("non era ancora in vigore"),
   },
   {
     nome: "art. 575 c.p. (codice in allegato 1)",
@@ -153,6 +195,8 @@ async function main() {
     try {
       const res = await client.callTool({ name: caso.tool, arguments: caso.args });
       const testo = (res.content ?? []).map((c) => c.text ?? "").join("\n");
+      // Un caso di vigenza che passa solo con l'avviso è corretto ma degradato: va visto nei log.
+      if (caso.args?.data_vigenza && AVVISO(testo)) dettaglio = "⚠️ testo storico non restituito: passato con l'avviso";
       const isErr = res.isError === true;
       const attesoErr = caso.erroreAtteso === true;
       if (attesoErr !== isErr) {

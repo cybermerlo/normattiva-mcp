@@ -27,7 +27,11 @@
  *  - budget di tempo rispettato anche se Normattiva non risponde;
  *  - date controllate (e convertite) prima di interrogare l'API;
  *  - tipo_atto normalizzato e ripieghi (D.M. → DECRETO) in tutti i tool;
- *  - testo_completo: niente testo troncato spacciato per completo.
+ *  - testo_completo: niente testo troncato spacciato per completo;
+ *  - vigenza: dettaglio-atto ignora la data e restituisce il testo di oggi
+ *    (verificato il 16/11/2026); il testo storico arriva da dettaglio-atto-urn
+ *    con !vig=, e se non arriva il testo di oggi esce con l'avviso, mai con la
+ *    data richiesta come se fosse il testo storico.
  *
  * Uso: npm run build && npm run test-guasti
  */
@@ -52,18 +56,39 @@ const inesistente = (b) => ({
 });
 
 // Articolo nel formato degli allegati (codici) o AKN (corpo dell'atto).
-const artAllegato = (n, testo) => ({
+// `extra` aggiunge campi all'atto: metadati (tipo, data e numero, data GU) e la
+// versione restituita (articoloDataInizioVigenza / articoloDataFineVigenza).
+const artAllegato = (n, testo, extra = {}) => ({
   status: 200,
   body: { code: null, message: null, success: true, data: { atto: {
     titolo: "ATTO DI PROVA", sottoTitolo: "(prova)",
     articoloHtml: `<div class="bodyTesto"><span class="attachment-just-text"><div> Art. ${n}. <br> ${testo} <br></div></span></div>`,
+    ...extra,
   } } },
 });
-const artAkn = (n, testo) => ({
+const artAkn = (n, testo, extra = {}) => ({
   status: 200,
   body: { code: null, message: null, success: true, data: { atto: {
     titolo: "LEGGE DI PROVA", sottoTitolo: "(prova)",
     articoloHtml: `<div class="bodyTesto"><h2 class="article-num-akn">Art. ${n}</h2><div class="art-comma-div-akn">${testo}</div></div>`,
+    ...extra,
+  } } },
+});
+// Versione restituita, nel formato dell'API (AAAAMMGG; "99999999" = senza termine).
+const vig = (inizio, fine = "99999999") => ({ articoloDataInizioVigenza: inizio, articoloDataFineVigenza: fine });
+// Metadati come li dà l'API, da cui il server compone la URN.
+const META_TUS = { tipoProvvedimentoDescrizione: "DECRETO LEGISLATIVO", annoProvvedimento: 1990, meseProvvedimento: 10, giornoProvvedimento: 31, numeroProvvedimento: 346, annoGU: 1990, meseGU: 11, giornoGU: 27 };
+const META_CPC = { tipoProvvedimentoDescrizione: "REGIO DECRETO", annoProvvedimento: 1940, meseProvvedimento: 10, giornoProvvedimento: 28, numeroProvvedimento: 1443, annoGU: 1940, meseGU: 10, giornoGU: 28 };
+const META_CC = { tipoProvvedimentoDescrizione: "REGIO DECRETO", annoProvvedimento: 1942, meseProvvedimento: 3, giornoProvvedimento: 16, numeroProvvedimento: 262, annoGU: 1942, meseGU: 4, giornoGU: 4 };
+// Risposta di dettaglio-atto-urn per un articolo non ancora in vigore alla data
+// (l'API vera la dà coi metadati completi dell'atto, data GU compresa).
+const nonAncoraVigente = (etichetta, fine, meta) => ({
+  status: 200,
+  body: { code: null, message: null, success: true, data: { atto: {
+    titolo: "ATTO DI PROVA",
+    articoloHtml: `<div class="bodyTesto"><span class="attachment-just-text"> ${etichetta}  NON ANCORA ESISTENTE O VIGENTE <br></span></div>`,
+    ...meta,
+    ...vig("0", fine),
   } } },
 });
 const attoSenzaTesto = {
@@ -85,6 +110,11 @@ const k = (codice, id, flag, sotto) => `${codice}|${id ?? ""}|${flag ?? ""}|${so
 const imposta = (chiave, ...risposte) => { copione.set(chiave, risposte); chiamate.set(chiave, 0); };
 const conta = (chiave) => chiamate.get(chiave) ?? 0;
 const sospese = new Set();
+// dettaglio-atto-urn: copione per URN (con !vig); senza copione «atto non trovato», come l'API.
+const copioneUrn = new Map();
+const urnRichieste = [];
+const impostaUrn = (urn, ...risposte) => { copioneUrn.set(urn, risposte); };
+const contaUrn = (urn) => urnRichieste.filter((u) => u === urn).length;
 
 const server = http.createServer((req, res) => {
   let dati = "";
@@ -100,6 +130,10 @@ const server = http.createServer((req, res) => {
       const seq = copione.get(chiave);
       if (DATE_GU[body.codiceRedazionale] && DATE_GU[body.codiceRedazionale] !== body.dataGU) r = ATTO_NON_TROVATO;
       else r = seq ? seq[Math.min(conta(chiave) - 1, seq.length - 1)] : inesistente(body);
+    } else if (req.url.endsWith("/atto/dettaglio-atto-urn")) {
+      urnRichieste.push(body.urn);
+      const seq = copioneUrn.get(body.urn);
+      r = seq ? seq[Math.min(contaUrn(body.urn) - 1, seq.length - 1)] : { status: 404, body: { message: "atto non trovato", code: "404" } };
     } else if (req.url.endsWith("/ricerca/avanzata")) {
       ricerche.push(body.denominazioneAtto);
       const atti = {
@@ -288,12 +322,105 @@ async function main() {
   r = await chiama({ nome_codice: "codice civile", articolo: 2043, data_vigenza: "2020/01/01" });
   verifica("data_vigenza malformata → errore di parametro, nessuna richiesta a Normattiva",
     r.errore && r.testo.includes("data non valida") && richieste.length === primaData, `${richieste.length - primaData} richieste: ${corto(r)}`);
-  imposta(k(CC, 2044, 2), artAllegato(2044, "Non è responsabile chi cagiona il danno per legittima difesa"));
+  // La data convertita finisce nella URN della versione storica (dettaglio-atto non la usa).
+  imposta(k(CC, 2044, 2), artAllegato(2044, "Non è responsabile chi cagiona il danno per legittima difesa", META_CC));
+  const URN_2044 = "urn:nir:stato:regio.decreto:1942-03-16;262:2~art2044!vig=2020-03-01";
+  impostaUrn(URN_2044, artAllegato(2044, "Non è responsabile chi cagiona il danno per legittima difesa", { ...META_CC, ...vig("19420421") }));
   r = await chiama({ nome_codice: "codice civile", articolo: 2044, data_vigenza: "1/3/2020" });
-  verifica("data_vigenza gg/mm/aaaa convertita in AAAA-MM-GG",
-    !r.errore && ultimoCorpo.get(k(CC, 2044, 2))?.dataVigenza === "2020-03-01" && r.testo.includes("vigenza: 2020-03-01"), `${JSON.stringify(ultimoCorpo.get(k(CC, 2044, 2)))} ${corto(r)}`);
+  verifica("data_vigenza gg/mm/aaaa convertita in AAAA-MM-GG (nella URN con !vig)",
+    !r.errore && contaUrn(URN_2044) === 1 && r.testo.includes("Testo vigente al 01/03/2020"), `${JSON.stringify(urnRichieste.slice(-2))} ${corto(r)}`);
   r = await chiama({ nome_codice: "codice civile", articolo: 2044, data_vigenza: "2023-02-30" });
   verifica("data impossibile (30 febbraio) rifiutata", r.errore && r.testo.includes("data non valida"), corto(r));
+
+  // --- Vigenza: il testo alla data richiesta --------------------------------------
+  //
+  // dettaglio-atto restituisce sempre il testo di oggi (qui: TUS art. 48 dopo il
+  // D.Lgs. 139/2024, versione 01/01/2025-31/12/2026, come l'API vera il 16/11/2026).
+  const TUS = "090G0384";
+  const AVVISO = "TESTO NON VIGENTE ALLA DATA RICHIESTA";
+  const TUS48_OGGI = "1. ((COMMA ABROGATO DAL D.LGS. 18 SETTEMBRE 2024, N. 139)) 4-bis. testo di oggi";
+  const TUS48_STORICO = "1. Gli ufficiali dello stato civile devono trasmettere all'ufficio del registro";
+  const URN_TUS48 = "urn:nir:stato:decreto.legislativo:1990-10-31;346:1~art48!vig=2024-01-02";
+  imposta(k(TUS, 48, 1), artAllegato(48, TUS48_OGGI, { ...META_TUS, ...vig("20250101", "20261231") }));
+
+  // Normattiva ignora la data e la versione storica non arriva → avviso, mai "vigente al".
+  impostaUrn(URN_TUS48, R500);
+  r = await chiama({ nome_codice: "testo unico successioni", articolo: 48, data_vigenza: "2024-01-02" });
+  verifica("testo di oggi senza versione storica → avviso esplicito, non 'Testo vigente al'",
+    !r.errore && r.testo.includes(AVVISO) && r.testo.includes("02/01/2024") && r.testo.includes("quello vigente OGGI") &&
+      !r.testo.includes("Testo vigente al 02/01/2024") && !r.testo.includes("vigenza: 2024-01-02"), corto(r));
+  verifica("avviso: indica la versione restituita, gli atti successivi citati e dove verificare",
+    r.testo.includes("in vigore dal 01/01/2025 al 31/12/2026") && r.testo.includes("18 SETTEMBRE 2024, N. 139") &&
+      r.testo.includes(`https://www.normattiva.it/uri-res/N2Ls?${URN_TUS48}`), r.testo.slice(0, 900));
+  verifica("avviso ripetuto anche in fondo al testo", r.testo.trim().endsWith("non è stato verificato come vigente al 02/01/2024.*"), r.testo.slice(-200));
+  verifica("versione storica chiesta per URN con !vig, 3 tentativi sull'errore temporaneo", contaUrn(URN_TUS48) === 3, `${contaUrn(URN_TUS48)} richieste`);
+
+  // La versione storica arriva → è quella che si restituisce, con le sue date.
+  impostaUrn(URN_TUS48, artAllegato(48, TUS48_STORICO, { ...META_TUS, ...vig("19910101", "20241002") }));
+  r = await chiama({ nome_codice: "testo unico successioni", articolo: 48, data_vigenza: "2024-01-02" });
+  verifica("versione storica per URN → testo al 02/01/2024, con le date della versione e la fonte",
+    !r.errore && r.testo.includes(TUS48_STORICO) && !r.testo.includes("18 SETTEMBRE 2024") && !r.testo.includes(AVVISO) &&
+      r.testo.includes("Testo vigente al 02/01/2024: versione in vigore dal 01/01/1991 al 02/10/2024") && r.testo.includes(URN_TUS48), corto(r));
+
+  // La versione di oggi comprende già la data → nessuna richiesta per URN.
+  const urnPrima = urnRichieste.length;
+  r = await chiama({ nome_codice: "testo unico successioni", articolo: 48, data_vigenza: "2025-06-01" });
+  verifica("versione di oggi che comprende la data → stesso testo, nessuna URN",
+    !r.errore && r.testo.includes("Testo vigente al 01/06/2025: versione in vigore dal 01/01/2025 al 31/12/2026") && r.testo.includes("4-bis. testo di oggi") &&
+      urnRichieste.length === urnPrima, `${urnRichieste.length - urnPrima} URN: ${corto(r)}`);
+
+  // Senza data: testo di oggi, con la versione; se finisce, si dice da quando cambia.
+  imposta(k("TEST0023", 1, 0), artAkn(1, "articolo che cambierà", vig("20200101", "20991231")));
+  r = await chiama({ codice_redazionale: "TEST0023", data_gu: "2020-01-01", articolo: 1 });
+  verifica("senza data: 'Testo vigente oggi' con la versione e la data da cui cambia",
+    !r.errore && r.testo.includes("Testo vigente oggi: versione in vigore dal 01/01/2020 al 31/12/2099") && r.testo.includes('data_vigenza="2100-01-01"') && urnRichieste.length === urnPrima, corto(r));
+
+  // Alla data l'articolo non c'era ancora: risposta, non errore, e niente testo di oggi.
+  imposta(k("040U1443", 183, 1, 2), artAllegato("183-bis", "Passaggio dal rito ordinario al rito sommario", { ...META_CPC, ...vig("20140913") }));
+  impostaUrn("urn:nir:stato:regio.decreto:1940-10-28;1443:1~art183bis!vig=2000-01-01", nonAncoraVigente("CODICE DI PROCEDURA CIVILE-art. 183 bis", "20140912", META_CPC));
+  r = await chiama({ nome_codice: "c.p.c.", articolo: 183, estensione: "bis", data_vigenza: "2000-01-01" });
+  verifica("articolo non ancora in vigore alla data → detto, con la data di decorrenza, senza il testo di oggi",
+    !r.errore && r.testo.includes("non era ancora in vigore") && r.testo.includes("13/09/2014") && !r.testo.includes("rito sommario"), corto(r));
+
+  // Normattiva non dichiara le date e la URN non si può comporre: controllo euristico.
+  imposta(k("TEST0020", 3, 0), artAkn(3, "Testo modificato dal D.Lgs. 18 settembre 2024, n. 139."));
+  r = await chiama({ codice_redazionale: "TEST0020", data_gu: "2020-01-01", articolo: 3, data_vigenza: "2021-05-01" });
+  verifica("vigenza non dichiarata + atto successivo citato → 'VIGENZA NON VERIFICATA' e l'atto citato",
+    !r.errore && r.testo.includes("VIGENZA NON VERIFICATA") && r.testo.includes("18 settembre 2024, n. 139") && r.testo.includes("quasi certamente NON") && !r.testo.includes("Testo vigente al"), corto(r));
+
+  // La URN individua due atti (una ripubblicazione): vale quello con la data GU giusta.
+  const META_448 = { tipoProvvedimentoDescrizione: "LEGGE", annoProvvedimento: 2001, meseProvvedimento: 12, giornoProvvedimento: 28, numeroProvvedimento: 448 };
+  imposta(k("TEST0021", 2, 0), artAkn(2, "testo di oggi", { ...META_448, annoGU: 2001, meseGU: 12, giornoGU: 29, ...vig("20050101") }));
+  const urn448 = "urn:nir:stato:legge:2001-12-28;448~art2!vig=2003-01-01";
+  const voce = (testo, gu, v) => artAkn(2, testo, { ...META_448, ...gu, ...v }).body.data.atto;
+  impostaUrn(urn448, { status: 200, body: { code: null, message: null, success: true, data: { atto: null, lista: [
+    voce("testo della ripubblicazione", { annoGU: 2002, meseGU: 1, giornoGU: 30 }, vig("0")),
+    voce("testo originale del 2002", { annoGU: 2001, meseGU: 12, giornoGU: 29 }, vig("20020101", "20041231")),
+  ] } } });
+  r = await chiama({ codice_redazionale: "TEST0021", data_gu: "2001-12-29", articolo: 2, data_vigenza: "2003-01-01" });
+  verifica("URN con due atti → quello con la data GU dell'atto chiesto",
+    !r.errore && r.testo.includes("testo originale del 2002") && !r.testo.includes("ripubblicazione") && r.testo.includes("Testo vigente al 01/01/2003"), corto(r));
+
+  // testo_completo alla data: ogni articolo con la sua versione, e il riepilogo in testa.
+  const META_T22 = { tipoProvvedimentoDescrizione: "LEGGE", annoProvvedimento: 2010, meseProvvedimento: 1, giornoProvvedimento: 1, numeroProvvedimento: 1, annoGU: 2010, meseGU: 1, giornoGU: 2 };
+  const urn22 = (n) => `urn:nir:stato:legge:2010-01-01;1~art${n}!vig=2015-01-01`;
+  imposta(k("TEST0022", 1, 0), artAkn(1, "primo mai modificato", { ...META_T22, ...vig("20100103") }));
+  imposta(k("TEST0022", 2, 0), artAkn(2, "secondo di oggi", { ...META_T22, ...vig("20200101") }));
+  imposta(k("TEST0022", 3, 0), artAkn(3, "terzo di oggi", { ...META_T22, ...vig("20200101") }));
+  imposta(k("TEST0022", 4, 0), artAkn(4, "quarto aggiunto nel 2020", { ...META_T22, ...vig("20200101") }));
+  impostaUrn(urn22(2), artAkn(2, "secondo del 2015", { ...META_T22, ...vig("20100103", "20191231") }));
+  impostaUrn(urn22(3), R500);
+  impostaUrn(urn22(4), nonAncoraVigente("LEGGE-art. 4", "20191231", META_T22));
+  r = await chiama({ codice_redazionale: "TEST0022", data_gu: "2010-01-02", testo_completo: true, data_vigenza: "2015-01-01" });
+  verifica("testo_completo alla data: storico dove serve, avviso sull'art. 3, art. 4 omesso",
+    !r.errore && r.testo.includes("primo mai modificato") && r.testo.includes("secondo del 2015") && !r.testo.includes("secondo di oggi") &&
+      r.testo.includes(`${AVVISO} per l'art. 3`) && r.testo.includes("Testo di OGGI") && r.testo.includes("terzo di oggi") &&
+      !r.testo.includes("quarto aggiunto") && r.testo.includes("non era ancora in vigore l'art. 4"), r.testo.slice(0, 1200));
+
+  // trova_atto_specifico con data: il rinvio a dettaglio_atto porta la data.
+  r = await chiama({ tipo_atto: "LEGGE", numero: 241, anno: 1990, data_vigenza: "2004-01-01" }, "trova_atto_specifico");
+  verifica("trova_atto_specifico: il rinvio a dettaglio_atto include data_vigenza",
+    !r.errore && r.testo.includes('data_gu="1990-08-18", data_vigenza="2004-01-01"'), corto(r));
 
   // --- Ricerche e tipo_atto ------------------------------------------------------
 
@@ -404,6 +531,10 @@ async function main() {
     r.errore && r.testo.includes("Errore temporaneo") && conta(k("TEST0016", 7, 0)) === 0, `${conta(k("TEST0016", 7, 0))} chiamate: ${corto(r)}`);
 
   await client.close();
+
+  // dettaglio-atto ignora dataVigenza: inviarla faceva solo credere che la usasse.
+  const conData = richieste.filter((b) => "dataVigenza" in b).length;
+  verifica("dettaglio-atto non riceve più dataVigenza", conData === 0, `${conData} richieste con dataVigenza`);
 
   // --- Budget di tempo, con un server dal budget corto (2 s) ---------------------
   const breve = await avvia(porta, { NORMATTIVA_BUDGET_MS: "2000" });

@@ -7,6 +7,7 @@ Questo server permette a **Claude** (via Claude Desktop, Cowork, o Claude Code) 
 ## Cosa può fare
 
 - **Dettaglio atto**: recupera il testo di un atto (un singolo articolo, anche `-bis`/`-ter`/…, o l'intero testo), identificandolo per **nome comune** (es. `nome_codice="codice civile"`), per tipo+numero+anno (es. "R.D. 639/1910") oppure per codice redazionale
+- **Testo vigente a una data** (`data_vigenza`): la versione storica di un articolo dalla multivigenza di Normattiva, con le date della versione restituita e un avviso esplicito quando il testo storico non è disponibile
 - **Corpi normativi**: elenco cablato e verificato di **~55 codici, testi unici e leggi fondamentali** (Costituzione, c.c., c.p., c.p.c., c.p.p., c.p.a., TUB, TUF, TUIR, TUEL, TU edilizia, ecc.) richiamabili per nome, con l'allegato giusto già selezionato
 - **Ricerca semplice**: cerca atti normativi per parole chiave
 - **Ricerca avanzata**: filtra per tipo di atto, date, vigenza, numero
@@ -105,6 +106,8 @@ dettaglio_atto(nome_codice="codice civile", articolo=2043)      → art. 2043 c.
 dettaglio_atto(nome_codice="c.p.", articolo=609, estensione="bis") → art. 609-bis c.p.
 dettaglio_atto(nome_codice="cpa", articolo=29)                  → art. 29 c.p.a.
 dettaglio_atto(tipo_atto="DECRETO LEGISLATIVO", numero=152, anno=2006, articolo=192)
+dettaglio_atto(nome_codice="testo unico successioni", articolo=48, data_vigenza="2024-01-02")
+                                                                 → art. 48 TUS vigente al 02/01/2024
 ```
 
 ## Codici tipo atto più comuni
@@ -137,6 +140,73 @@ dettaglio_atto(tipo_atto="DECRETO LEGISLATIVO", numero=152, anno=2006, articolo=
 - I log vengono scritti su `stderr` (non interferiscono con il protocollo MCP)
 - `dettaglio_atto` gestisce anche i **testi unici e i codici approvati con decreto** (codice civile, penale, procedura civile/penale, c.p.a., TULPS, legge fallimentare, ecc.): i loro articoli stanno negli **allegati** dell'atto (`flagTipoArticolo` dell'API: 0 = corpo, N = allegato N-esimo) e vengono cercati automaticamente in corpo e allegati 1–3. Il **codice civile** è l'allegato 2 del R.D. 262/1942 (l'allegato 1 sono le preleggi); il **c.p.a.** è l'allegato 2 del D.Lgs. 104/2010.
 - Gli articoli con estensione (`-bis`, `-ter`, … fino a `-vicies`) si recuperano con `articolo=N` + `estensione` (campo `sottoArticolo` dell'API: 2 = bis, 3 = ter, …).
+
+### Vigenza: il testo a una data passata
+
+Fino alla 1.5.0 `dettaglio_atto` inviava `data_vigenza` a Normattiva e la
+stampava nell'intestazione ("vigenza: 2024-01-02"), ma il testo era sempre
+quello vigente oggi. Verificato sull'API il 16/11/2026:
+
+- **`/atto/dettaglio-atto` restituisce sempre il testo vigente oggi.** Ignora
+  `dataVigenza` in ogni formato (AAAA-MM-GG; AAAA-GG-MM, come indica la
+  documentazione; anche valori senza senso) e ignora `versione`, `idGruppo` e
+  `progressivo`. Il server quindi non la invia più.
+- **Ogni risposta dichiara però la versione restituita**, nei campi
+  `articoloDataInizioVigenza` e `articoloDataFineVigenza` (AAAAMMGG; `0` = non
+  indicata, `99999999` = senza termine). Es. TUS art. 48 oggi: dal 01/01/2025 al
+  31/12/2026.
+- **Il testo storico viene da `/atto/dettaglio-atto-urn`** (rev. 10 della
+  documentazione Open Data, 10/03/2026) con una URN NIR e il suffisso
+  `!vig=AAAA-MM-GG`. Senza `!vig` quell'endpoint restituisce l'ultima versione
+  anche se futura (TUS art. 48: «ARTICOLO ABROGATO», in vigore dal 01/01/2027),
+  quindi il server lo usa solo con la data.
+- **La URN va scritta come la vuole il parser dell'API**: emettitore `stato` e tipo
+  d'atto come denominazione con i punti, es.
+  `urn:nir:stato:decreto.del.presidente.della.repubblica:1986-04-26;131~art48!vig=2024-01-02`.
+  La forma canonica `urn:nir:presidente.repubblica:decreto:…` è rifiutata (HTTP
+  400, codice 1003), come la forma `AAAA;numero` indicata dalla documentazione.
+  Allegato `:N` (lo stesso N di `flagTipoArticolo`), estensione attaccata al
+  numero (`~art163bis`), Costituzione `urn:nir:stato:costituzione:1947-12-27`
+  senza numero. I regi decreti-legge danno «atto non trovato» in tutte le forme
+  provate: per loro c'è solo l'avviso.
+
+Come si comporta `dettaglio_atto` con `data_vigenza`:
+
+- l'articolo si prende come sempre; se la versione dichiarata comprende la data
+  è già il testo giusto (nessuna richiesta in più), altrimenti si chiede per URN
+  quella vigente alla data. Sotto l'intestazione c'è sempre una riga che dice
+  quale versione è stata restituita, es. *"Testo vigente al 02/01/2024: versione
+  in vigore dal 01/01/1991 al 02/10/2024, dalla multivigenza di Normattiva"*, con
+  il link per verificarla su normattiva.it (il resolver del sito accetta la stessa
+  URN);
+- se alla data l'articolo non c'era ancora, Normattiva risponde «NON ANCORA
+  ESISTENTE O VIGENTE» e il server lo dice, senza il testo di oggi;
+- se la versione storica non arriva (URN non componibile o non riconosciuta,
+  errore persistente, tempo esaurito), il testo di oggi esce con l'avviso
+  **"TESTO NON VIGENTE ALLA DATA RICHIESTA"** in testa e in fondo, le date della
+  versione restituita, il motivo e il link per verificare. Se Normattiva non
+  dichiara nemmeno le date, l'avviso è **"VIGENZA NON VERIFICATA"**;
+- controllo euristico: un testo vigente a una data non può citare atti datati
+  dopo di essa (le versioni storiche provate non ne citano, il testo di oggi del
+  TUS art. 48 cita due volte il D.Lgs. 18 settembre 2024, n. 139). Gli atti
+  successivi trovati nel testo vengono elencati nell'avviso;
+- `testo_completo` fa lo stesso articolo per articolo, con un riepilogo in testa
+  degli articoli senza versione storica o non ancora in vigore;
+- senza `data_vigenza` la riga dice *"Testo vigente oggi: versione in vigore
+  dal …"* e, se la versione ha una data di fine, da quando il testo cambia.
+
+In `ricerca_avanzata` e `trova_atto_specifico` il parametro `vigenza` dell'API è
+solo un filtro sugli atti (esclude quelli entrati in vigore dopo la data, non
+quelli abrogati prima) e non restituisce testi: le descrizioni ora lo dicono, e il
+rinvio a `dettaglio_atto` nei risultati porta con sé la data.
+
+Test: `npm run test-guasti` simula una risposta che ignora la data (avviso), la
+versione storica per URN, la data già compresa nella versione di oggi,
+l'articolo non ancora in vigore, la URN con due atti e `testo_completo`;
+`npm run smoke` prova contro l'API reale TUS art. 48 e D.P.R. 131/1986 art. 48 al
+2024-01-02, c.p.c. art. 163-bis al 2022-01-01 e 183-bis al 2000-01-01;
+`npm run valida-corpi` controlla ogni settimana che la URN di ogni voce della
+tabella sia riconosciuta.
 
 ### Limiti di dimensione e di tempo
 

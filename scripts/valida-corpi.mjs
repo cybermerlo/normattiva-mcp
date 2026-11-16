@@ -11,6 +11,13 @@
  * l'elenco a corpi_normativi e per ogni voce recupera l'intestazione +
  * art. 1 con dettaglio_atto(nome_codice=...). PASS se torna un articolo.
  *
+ * Per ogni voce controlla anche il testo per data (data_vigenza): chiede l'art.
+ * 1 al 1900-01-01, prima di ogni atto della tabella, così la versione di oggi
+ * non comprende la data e il server deve comporre la URN dell'atto e chiederla
+ * a dettaglio-atto-urn. Atteso: «non era ancora in vigore». Se invece esce
+ * l'avviso, il testo per data non funziona per quella voce (WARN: il testo di
+ * oggi resta corretto, ma una richiesta storica avrà solo l'avviso).
+ *
  * Pensato per l'esecuzione SETTIMANALE in CI (è ~1 chiamata per corpo,
  * sequenziale e con pausa: gentile con l'API pubblica).
  *
@@ -50,6 +57,7 @@ async function main() {
 
   const falliti = [];
   const avvisi = [];
+  const senzaStorico = [];
   for (const nome of nomi) {
     await sleep(PAUSA_MS);
     try {
@@ -70,12 +78,29 @@ async function main() {
       falliti.push([nome, String(e).slice(0, 120)]);
       console.log(`❌ ${nome} — ${String(e).slice(0, 80)}`);
     }
+    // Testo per data: la URN composta dal server deve individuare l'atto.
+    await sleep(PAUSA_MS);
+    try {
+      const res = await client.callTool({ name: "dettaglio_atto", arguments: { nome_codice: nome, articolo: 1, data_vigenza: "1900-01-01" } });
+      const testo = (res.content ?? []).map((c) => c.text ?? "").join("\n");
+      if (res.isError !== true && testo.includes("non era ancora in vigore")) {
+        console.log(`   ✅ testo per data (URN riconosciuta)`);
+      } else {
+        const motivo = /non è riuscito \((.*?)\)\./.exec(testo)?.[1] ?? testo.slice(0, 120);
+        senzaStorico.push([nome, motivo]);
+        console.log(`   ⚠️  testo per data non disponibile: ${motivo.replace(/\n/g, " ").slice(0, 120)}`);
+      }
+    } catch (e) {
+      senzaStorico.push([nome, String(e).slice(0, 120)]);
+    }
   }
 
   await client.close();
 
   console.log(`\nEsito: ${nomi.length - falliti.length - avvisi.length} PASS, ${avvisi.length} WARN, ${falliti.length} FAIL`);
+  console.log(`Testo per data: ${nomi.length - senzaStorico.length} su ${nomi.length} voci${senzaStorico.length ? ` (WARN per ${senzaStorico.length})` : ""}`);
   for (const [n, d] of avvisi) console.log(`  WARN ${n}: ${d.replace(/\n/g, " ")}`);
+  for (const [n, d] of senzaStorico) console.log(`  WARN testo per data ${n}: ${d.replace(/\n/g, " ")}`);
   for (const [n, d] of falliti) console.log(`  FAIL ${n}: ${d.replace(/\n/g, " ")}`);
   if (falliti.length > 0) process.exit(1);
 }
