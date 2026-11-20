@@ -422,6 +422,86 @@ async function main() {
   verifica("trova_atto_specifico: il rinvio a dettaglio_atto include data_vigenza",
     !r.errore && r.testo.includes('data_gu="1990-08-18", data_vigenza="2004-01-01"'), corto(r));
 
+  // Atti di prova per i casi che seguono: LEGGE 1° gennaio 20NN, n. NN (GU il giorno dopo).
+  const meta = (nn) => ({ tipoProvvedimentoDescrizione: "LEGGE", annoProvvedimento: 2000 + nn, meseProvvedimento: 1, giornoProvvedimento: 1, numeroProvvedimento: nn, annoGU: 2000 + nn, meseGU: 1, giornoGU: 2 });
+  const urnDi = (nn, art) => `urn:nir:stato:legge:${2000 + nn}-01-01;${nn}~art${art}!vig=2015-01-01`;
+  const guDi = (nn) => `${2000 + nn}-01-02`;
+
+  // La URN restituisce un altro articolo (qui: l'estensione persa) → avviso, non quel testo.
+  imposta(k("TEST0030", 5, 0, 2), artAkn("5-bis", "testo di oggi del 5-bis", { ...meta(30), ...vig("20200101") }));
+  impostaUrn(urnDi(30, "5bis"), artAkn(5, "testo dell'art. 5 del 2015", { ...meta(30), ...vig("20100103", "20191231") }));
+  r = await chiama({ codice_redazionale: "TEST0030", data_gu: guDi(30), articolo: 5, estensione: "bis", data_vigenza: "2015-01-01" });
+  verifica("URN che restituisce un altro articolo → avviso col testo di oggi, mai l'altro articolo",
+    !r.errore && r.testo.includes(AVVISO) && r.testo.includes("un altro articolo") && r.testo.includes("testo di oggi del 5-bis") &&
+      !r.testo.includes("testo dell'art. 5 del 2015"), corto(r));
+
+  // Un atto solo per URN, senza data GU nella risposta: si accetta. Il testo di
+  // oggi non dichiara date: non si può dire che sia diverso da quello storico.
+  imposta(k("TEST0031", 1, 0), artAkn(1, "testo di oggi senza date", meta(31)));
+  const { annoGU: _a, meseGU: _m, giornoGU: _g, ...senzaGU } = meta(31);
+  impostaUrn(urnDi(31, 1), artAkn(1, "testo del 2015", { ...senzaGU, ...vig("20110301", "20191231") }));
+  r = await chiama({ codice_redazionale: "TEST0031", data_gu: guDi(31), articolo: 1, data_vigenza: "2015-01-01" });
+  verifica("URN con un solo atto senza data GU → versione storica accettata",
+    !r.errore && r.testo.includes("testo del 2015") && r.testo.includes("Testo vigente al 01/01/2015") && !r.testo.includes(AVVISO), corto(r));
+  verifica("versione storica con testo di oggi senza date → non dice che il testo di oggi è diverso",
+    !r.testo.includes("il testo vigente oggi è diverso"), r.testo.slice(0, 600));
+
+  // testo_completo: al primo 409 su una URN non si chiedono altre versioni.
+  for (let n = 1; n <= 10; n++) {
+    imposta(k("TEST0032", n, 0), artAkn(n, `testo di oggi ${n}`, { ...meta(32), ...vig("20200101") }));
+    impostaUrn(urnDi(32, n), artAkn(n, `storico ${n}`, { ...meta(32), ...vig("20120103", "20191231") }));
+  }
+  impostaUrn(urnDi(32, 1), R409);
+  r = await chiama({ codice_redazionale: "TEST0032", data_gu: guDi(32), testo_completo: true, data_vigenza: "2015-01-01" });
+  const dopoBlocco = [7, 8, 9, 10].map((n) => contaUrn(urnDi(32, n)));
+  verifica("testo_completo alla data: blocco anti-bot su una URN → nessuna URN nei gruppi successivi",
+    dopoBlocco.every((c) => c === 0) && contaUrn(urnDi(32, 1)) === 2, `${JSON.stringify(dopoBlocco)}, art. 1: ${contaUrn(urnDi(32, 1))}`);
+  verifica("testo_completo alla data: dopo il blocco testo di oggi con avviso e invito ad attendere",
+    !r.errore && r.testo.includes("storico 2") && r.testo.includes("testo di oggi 7") && r.testo.includes(`${AVVISO} per gli artt. 1, 7, 8, 9, 10`) &&
+      r.testo.includes("non prolungare il blocco"), r.testo.slice(0, 900));
+
+  // testo_completo: scansione già fermata da un 409 → nessuna richiesta per URN.
+  imposta(k("TEST0033", 1, 0), artAkn(1, "uno", { ...meta(33), ...vig("20200101") }));
+  imposta(k("TEST0033", 2, 0), artAkn(2, "due", { ...meta(33), ...vig("20200101") }));
+  imposta(k("TEST0033", 3, 0), R409);
+  r = await chiama({ codice_redazionale: "TEST0033", data_gu: guDi(33), testo_completo: true, data_vigenza: "2015-01-01" });
+  const urn33 = urnRichieste.filter((u) => u.startsWith("urn:nir:stato:legge:2033-01-01;33")).length;
+  verifica("testo_completo alla data: scansione bloccata → nessuna URN, avviso con invito ad attendere",
+    urn33 === 0 && !r.errore && r.testo.includes(AVVISO) && r.testo.includes("mezzo minuto"), `${urn33} URN: ${r.testo.slice(0, 600)}`);
+
+  // Testo di oggi vuoto: con la data si chiede comunque la versione storica.
+  imposta(k("TEST0034", 2, 0), { status: 200, body: { code: null, message: null, success: true, data: { atto: { titolo: "ATTO DI PROVA", articoloHtml: "<div></div>", ...meta(34) } } } });
+  impostaUrn(urnDi(34, 2), artAkn(2, "testo storico dell'art. 2", { ...meta(34), ...vig("20140101", "20191231") }));
+  r = await chiama({ codice_redazionale: "TEST0034", data_gu: guDi(34), articolo: 2, data_vigenza: "2015-01-01" });
+  verifica("testo di oggi vuoto + data → versione storica per URN",
+    !r.errore && r.testo.includes("testo storico dell'art. 2") && r.testo.includes("Testo vigente al 01/01/2015"), corto(r));
+  r = await chiama({ codice_redazionale: "TEST0034", data_gu: guDi(34), articolo: 2 });
+  verifica("testo di oggi vuoto senza data → 'non è disponibile', nessuna URN", !r.errore && r.testo.includes("non è disponibile") && contaUrn(urnDi(34, 2)) === 1, corto(r));
+
+  // Riepilogo di testo_completo: date non dichiarate → "non verificata", non "non vigente".
+  imposta(k("TEST0035", 1, 0), artAkn(1, "uno senza date", meta(35)));
+  imposta(k("TEST0035", 2, 0), artAkn(2, "due del 2020", { ...meta(35), ...vig("20200101") }));
+  impostaUrn(urnDi(35, 1), R500);
+  impostaUrn(urnDi(35, 2), R500);
+  r = await chiama({ codice_redazionale: "TEST0035", data_gu: guDi(35), testo_completo: true, data_vigenza: "2015-01-01" });
+  verifica("riepilogo: 'VIGENZA NON VERIFICATA' per l'art. senza date, 'NON VIGENTE' per l'altro",
+    !r.errore && r.testo.includes("VIGENZA NON VERIFICATA per l'art. 1") && r.testo.includes(`${AVVISO} per l'art. 2`), r.testo.slice(0, 900));
+
+  // Articolo non ancora in vigore: restano i rinvii in coda.
+  imposta(k("TEST0036", 1, 0), artAkn(1, "primo", { ...meta(36), ...vig("20200101") }));
+  imposta(k("TEST0036", 2, 0), artAkn(2, "secondo", { ...meta(36), ...vig("20200101") }));
+  impostaUrn(urnDi(36, 1), nonAncoraVigente("LEGGE-art. 1", "20191231", meta(36)));
+  r = await chiama({ codice_redazionale: "TEST0036", data_gu: guDi(36), data_vigenza: "2015-01-01" });
+  verifica("art. 1 non ancora in vigore → detto, con il rinvio ad articolo=N in coda",
+    !r.errore && r.testo.includes("non era ancora in vigore") && r.testo.includes("L'atto contiene più articoli") && !r.testo.includes("primo"), corto(r));
+
+  // testo_completo senza data: una data di fine già passata non annuncia un cambiamento.
+  imposta(k("TEST0037", 1, 0), artAkn(1, "uno", vig("20100101", "20201231")));
+  imposta(k("TEST0037", 2, 0), artAkn(2, "due", vig("20100101")));
+  r = await chiama({ codice_redazionale: "TEST0037", data_gu: guDi(37), testo_completo: true });
+  verifica("testo_completo senza data: fine già passata → invito a verificare, non 'il testo cambia'",
+    !r.errore && r.testo.includes("verifica che sia ancora il testo vigente") && !r.testo.includes("il testo cambia"), r.testo.slice(0, 600));
+
   // --- Ricerche e tipo_atto ------------------------------------------------------
 
   // tipo_atto minuscolo → LEGGE (prima: "Nessun atto trovato per legge n. 241/1990").

@@ -18,7 +18,8 @@
  * l'avviso, il testo per data non funziona per quella voce (WARN: il testo di
  * oggi resta corretto, ma una richiesta storica avrà solo l'avviso).
  *
- * Pensato per l'esecuzione SETTIMANALE in CI (è ~1 chiamata per corpo,
+ * Pensato per l'esecuzione SETTIMANALE in CI (2 chiamate al tool per corpo,
+ * ~3 richieste a Normattiva: art. 1 di oggi, art. 1 al 1900 e la sua URN;
  * sequenziale e con pausa: gentile con l'API pubblica).
  *
  * Uso: npm run build && npm run valida-corpi

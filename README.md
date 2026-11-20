@@ -182,16 +182,24 @@ Come si comporta `dettaglio_atto` con `data_vigenza`:
 - se alla data l'articolo non c'era ancora, Normattiva risponde «NON ANCORA
   ESISTENTE O VIGENTE» e il server lo dice, senza il testo di oggi;
 - se la versione storica non arriva (URN non componibile o non riconosciuta,
-  errore persistente, tempo esaurito), il testo di oggi esce con l'avviso
+  errore persistente, tempo esaurito, blocco anti-bot, oppure per URN arriva un
+  altro articolo: numero ed estensione si confrontano con quelli chiesti), il
+  testo di oggi esce con l'avviso
   **"TESTO NON VIGENTE ALLA DATA RICHIESTA"** in testa e in fondo, le date della
   versione restituita, il motivo e il link per verificare. Se Normattiva non
   dichiara nemmeno le date, l'avviso è **"VIGENZA NON VERIFICATA"**;
+- se oggi l'articolo non ha testo, con `data_vigenza` la versione alla data si
+  chiede comunque; se non arriva, la risposta dice che la data non è stata
+  applicata;
 - controllo euristico: un testo vigente a una data non può citare atti datati
   dopo di essa (le versioni storiche provate non ne citano, il testo di oggi del
   TUS art. 48 cita due volte il D.Lgs. 18 settembre 2024, n. 139). Gli atti
   successivi trovati nel testo vengono elencati nell'avviso;
 - `testo_completo` fa lo stesso articolo per articolo, con un riepilogo in testa
-  degli articoli senza versione storica o non ancora in vigore;
+  degli articoli senza versione storica (distinguendo "non vigente" da "non
+  verificata") o non ancora in vigore. Al primo blocco anti-bot, nella scansione
+  o su una URN, non chiede altre versioni: gli articoli restanti escono con
+  l'avviso e l'invito ad attendere;
 - senza `data_vigenza` la riga dice *"Testo vigente oggi: versione in vigore
   dal …"* e, se la versione ha una data di fine, da quando il testo cambia.
 
