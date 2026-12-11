@@ -251,7 +251,7 @@ async function main() {
       const attesoErr = caso.erroreAtteso === true;
       if (attesoErr !== isErr) {
         esito = "FAIL";
-        dettaglio = `isError=${isErr}, atteso ${attesoErr}`;
+        dettaglio = `isError=${isErr}, atteso ${attesoErr}: ${testo.slice(0, 160).replace(/\n/g, " ")}…`;
       } else if (testo.length > MAX_RISPOSTA_CHAR + MARGINE_NOTA) {
         esito = "FAIL";
         dettaglio = `risposta di ${testo.length} char: oltre il limite di dimensione di un tool result`;
