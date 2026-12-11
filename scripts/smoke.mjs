@@ -14,6 +14,8 @@
  *     prima degli utenti.
  *
  * Uso: npm run build && npm run smoke
+ *      npm run smoke -- decimale vigenza   (solo i casi col nome che contiene
+ *      una delle parole: per provare dal vivo con poche chiamate)
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -192,6 +194,12 @@ const MAX_RISPOSTA_CHAR = Number(process.env.NORMATTIVA_MAX_RISPOSTA_CHAR) || 40
 const MARGINE_NOTA = 400; // la nota di troncamento appesa dal server
 
 async function main() {
+  const filtri = process.argv.slice(2).map((f) => f.toLowerCase());
+  const casi = filtri.length ? CASI.filter((c) => filtri.some((f) => c.nome.toLowerCase().includes(f))) : CASI;
+  if (!casi.length) {
+    console.error(`Nessun caso corrisponde a: ${filtri.join(", ")}`);
+    process.exit(1);
+  }
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["build/index.js"],
@@ -215,7 +223,7 @@ async function main() {
   }
 
   let falliti = 0;
-  for (const caso of CASI) {
+  for (const caso of casi) {
     await sleep(PAUSA_MS);
     const t0 = Date.now();
     let esito = "PASS";
@@ -246,16 +254,18 @@ async function main() {
   }
 
   // Verifica cache: la seconda richiesta identica deve essere servita in-memory.
-  const t0 = Date.now();
-  await client.callTool({ name: "dettaglio_atto", arguments: { nome_codice: "codice civile", articolo: 2043 } });
-  console.log(`ℹ️  cache: richiesta ripetuta servita in ${Date.now() - t0}ms`);
+  if (!filtri.length) {
+    const t0 = Date.now();
+    await client.callTool({ name: "dettaglio_atto", arguments: { nome_codice: "codice civile", articolo: 2043 } });
+    console.log(`ℹ️  cache: richiesta ripetuta servita in ${Date.now() - t0}ms`);
+  }
 
   await client.close();
   if (falliti > 0) {
     console.error(`\n${falliti} caso/i FALLITI.`);
     process.exit(1);
   }
-  console.log(`\nTutti i ${CASI.length} casi superati.`);
+  console.log(`\nTutti i ${casi.length} casi superati${filtri.length ? ` (su ${CASI.length})` : ""}.`);
 }
 
 main().catch((e) => {
