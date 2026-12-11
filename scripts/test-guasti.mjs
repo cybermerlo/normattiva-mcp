@@ -27,6 +27,9 @@
  *  - budget di tempo rispettato anche se Normattiva non risponde;
  *  - date controllate (e convertite) prima di interrogare l'API;
  *  - tipo_atto normalizzato e ripieghi (D.M. → DECRETO) in tutti i tool;
+ *  - ricerche e atti_aggiornati: ritentativi, errori dichiarati come tali e
+ *    budget di tempo rispettato anche con i ripieghi; date di atti_aggiornati
+ *    controllate prima di interrogare l'API;
  *  - testo_completo: niente testo troncato spacciato per completo;
  *  - vigenza: dettaglio-atto ignora la data e restituisce il testo di oggi
  *    (verificato il 16/11/2026); il testo storico arriva da dettaglio-atto-urn
@@ -113,6 +116,11 @@ const sospese = new Set();
 // dettaglio-atto-urn: copione per URN (con !vig); senza copione «atto non trovato», come l'API.
 const copioneUrn = new Map();
 const urnRichieste = [];
+// Ricerca semplice e atti aggiornati: comportamento scelto dal testo cercato o dalla data d'inizio.
+const ricercheSemplici = [];
+const aggiornati = [];
+const ATTO_TROVATO = { codiceRedazionale: "090G0294", dataGU: "1990-08-18", descrizioneAtto: "LEGGE 7 agosto 1990, n. 241" };
+const lista = (atti) => ({ status: 200, body: { listaAtti: atti, numeroAttiTrovati: atti.length, paginaCorrente: 1, numeroPagine: 1 } });
 const impostaUrn = (urn, ...risposte) => { copioneUrn.set(urn, risposte); };
 const contaUrn = (urn) => urnRichieste.filter((u) => u === urn).length;
 
@@ -147,6 +155,20 @@ const server = http.createServer((req, res) => {
         const a = atti[`${body.denominazioneAtto}|${body.numeroProvvedimento}|${body.annoProvvedimento}`];
         r = { status: 200, body: { listaAtti: a ? [a] : [], numeroAttiTrovati: a ? 1 : 0, paginaCorrente: 1, numeroPagine: 1 } };
       }
+    } else if (req.url.endsWith("/ricerca/semplice")) {
+      ricercheSemplici.push(body.testoRicerca);
+      const volte = ricercheSemplici.filter((t) => t === body.testoRicerca).length;
+      if (body.testoRicerca === "normattiva sospesa") r = SOSPESA;
+      else if (body.testoRicerca === "normattiva in errore") r = R500;
+      else if (body.testoRicerca === "errore alla prima") r = volte === 1 ? R500 : lista([ATTO_TROVATO]);
+      else r = lista([ATTO_TROVATO]);
+    } else if (req.url.endsWith("/ricerca/aggiornati")) {
+      aggiornati.push(body);
+      const inizio = String(body.dataInizioAggiornamento).slice(0, 10);
+      if (inizio === "2099-01-01") r = SOSPESA;
+      else if (inizio === "2098-01-01") r = R500;
+      else if (inizio === "2097-01-01") r = { status: 400, body: { message: "La data finale non può essere precedente alla data iniziale", code: "1503" } };
+      else r = lista([ATTO_TROVATO]);
     } else {
       r = { status: 404, body: { message: "rotta sconosciuta al finto Normattiva" } };
     }
@@ -550,6 +572,31 @@ async function main() {
   verifica("ricerca rifiutata (400) → messaggio dell'API, non 'temporaneo'",
     r.errore && r.testo.includes("Parametri di ricerca non validi") && !r.testo.includes("temporaneo") && !r.testo.includes("Nessun atto trovato"), corto(r));
 
+  // Ricerca semplice: l'errore generico si ritenta; se persiste è un errore, non "nessun atto".
+  r = await chiama({ testo: "errore alla prima" }, "ricerca_semplice");
+  verifica("ricerca_semplice: errore generico ritentato fino ai risultati",
+    !r.errore && r.testo.includes("090G0294") && ricercheSemplici.filter((t) => t === "errore alla prima").length === 2, corto(r));
+  r = await chiama({ testo: "normattiva in errore" }, "ricerca_semplice");
+  verifica("ricerca_semplice: errore persistente → errore temporaneo, 3 richieste, non 'Nessun atto'",
+    r.errore && r.testo.includes("Errore temporaneo di Normattiva") && !r.testo.includes("Nessun atto") &&
+      ricercheSemplici.filter((t) => t === "normattiva in errore").length === 3, corto(r));
+
+  // atti_aggiornati: date controllate prima di chiamare Normattiva, e convertite.
+  r = await chiama({ data_inizio: "2025/01/01", data_fine: "2025-01-31" }, "atti_aggiornati");
+  verifica("atti_aggiornati: data malformata → messaggio sul formato, nessuna richiesta",
+    r.errore && r.testo.includes("data non valida") && r.testo.includes("AAAA-MM-GG") && !r.testo.includes("temporaneo") && aggiornati.length === 0, `${aggiornati.length} richieste: ${corto(r)}`);
+  r = await chiama({ data_inizio: "1/1/2025", data_fine: "31.01.2025" }, "atti_aggiornati");
+  verifica("atti_aggiornati: gg/mm/aaaa convertite, giornate intere",
+    !r.errore && r.testo.includes("090G0294") && aggiornati.at(-1)?.dataInizioAggiornamento === "2025-01-01T00:00:00.000Z" &&
+      aggiornati.at(-1)?.dataFineAggiornamento === "2025-01-31T23:59:59.999Z", `${JSON.stringify(aggiornati.at(-1))} ${corto(r)}`);
+  const primaAgg = aggiornati.length;
+  r = await chiama({ data_inizio: "2097-01-01", data_fine: "2096-01-01" }, "atti_aggiornati");
+  verifica("atti_aggiornati: errore con messaggio (400) → riportato, una richiesta, non 'temporaneo'",
+    r.errore && r.testo.includes("precedente alla data iniziale") && !r.testo.includes("temporaneo") && aggiornati.length - primaAgg === 1, `${aggiornati.length - primaAgg} richieste: ${corto(r)}`);
+  r = await chiama({ data_inizio: "2098-01-01", data_fine: "2098-01-31" }, "atti_aggiornati");
+  verifica("atti_aggiornati: errore generico persistente → errore temporaneo dopo 3 richieste",
+    r.errore && r.testo.includes("Errore temporaneo di Normattiva") && aggiornati.length - primaAgg === 4, `${aggiornati.length - primaAgg} richieste: ${corto(r)}`);
+
   // --- Vista di default (senza articolo) ---------------------------------------
 
   // Codice: l'art. 1 ha un falso 404 → ritentato.
@@ -624,6 +671,14 @@ async function main() {
     r.errore && r.ms < 4000 && r.testo.includes("Errore temporaneo"), `${r.ms} ms: ${corto(r)}`);
   r = await breve.chiama({ tipo_atto: "LEGGE", numero: 997, anno: 2020, articolo: 1 });
   verifica("Normattiva non risponde: ricerca → risposta entro il budget", r.errore && r.ms < 4000, `${r.ms} ms: ${corto(r)}`);
+  r = await breve.chiama({ testo: "normattiva sospesa" }, "ricerca_semplice");
+  verifica("Normattiva non risponde: ricerca_semplice → entro il budget", r.errore && r.ms < 4000 && /Errore temporaneo|Tempo esaurito/.test(r.testo), `${r.ms} ms: ${corto(r)}`);
+  r = await breve.chiama({ tipo_atto: "D.M.", numero_provvedimento: 997, anno_provvedimento: 2020 }, "ricerca_avanzata");
+  verifica("Normattiva non risponde: ricerca_avanzata (con ripiego) → entro il budget", r.errore && r.ms < 4000, `${r.ms} ms: ${corto(r)}`);
+  r = await breve.chiama({ tipo_atto: "D.M.", numero: 997, anno: 2020 }, "trova_atto_specifico");
+  verifica("Normattiva non risponde: trova_atto_specifico (con ripiego) → entro il budget", r.errore && r.ms < 4000, `${r.ms} ms: ${corto(r)}`);
+  r = await breve.chiama({ data_inizio: "2099-01-01", data_fine: "2099-01-31" }, "atti_aggiornati");
+  verifica("Normattiva non risponde: atti_aggiornati → entro il budget", r.errore && r.ms < 4000, `${r.ms} ms: ${corto(r)}`);
   imposta(k("TEST0011", 5, 0), SOSPESA);
   r = await breve.chiama({ codice_redazionale: "TEST0011", data_gu: "2020-01-01", articolo: 5 });
   verifica("Normattiva non risponde: esplorazione delle sezioni → entro il budget, allegati non interrogati",

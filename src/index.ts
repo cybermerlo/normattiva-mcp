@@ -252,35 +252,6 @@ async function apiGet(endpoint: string): Promise<unknown> {
   return data;
 }
 
-async function apiPost(endpoint: string, body: unknown): Promise<unknown> {
-  const key = `POST ${endpoint} ${JSON.stringify(body)}`;
-  const hit = cacheGet(key);
-  if (hit !== undefined) return hit;
-
-  const url = `${API_BASE}${endpoint}`;
-  console.error(`[Normattiva MCP] POST ${url}`);
-  console.error(`[Normattiva MCP] Body: ${JSON.stringify(body)}`);
-
-  const response = await fetchRetry(url, {
-    method: "POST",
-    headers: COMMON_HEADERS,
-    body: JSON.stringify(body),
-  });
-
-  if (!response.ok) {
-    const dettaglio = messaggioApi(await response.text().catch(() => ""));
-    throw new Error(`Errore API Normattiva — ${spiegaHttp(response.status)}${dettaglio ? `: ${dettaglio}` : ""}`);
-  }
-
-  // Alcune API restituiscono testo semplice (es. token), altre JSON
-  const contentType = response.headers.get("content-type") || "";
-  const data = contentType.includes("application/json")
-    ? await response.json()
-    : await response.text();
-  cacheSet(key, data, cacheTtlFor(endpoint));
-  return data;
-}
-
 /**
  * Formatta la lista degli atti in un formato leggibile
  */
@@ -1636,6 +1607,21 @@ async function conRipieghi<T>(denominazioni: string[], cerca: (d: string) => Pro
   return { r, usata };
 }
 
+/**
+ * Messaggio per una ricerca dei tool non riuscita (errore, blocco anti-bot o
+ * tempo esaurito): non è una ricerca a vuoto, e va detto.
+ */
+function ricercaFallita(e: EsitoApi, cosa: string): string {
+  return spiegaErrore(comeErrore(e), `${cosa} non è andata a buon fine`, "Questo NON indica che non ci siano atti corrispondenti.");
+}
+
+/** Una ricerca senza esito utile: risultati vuoti, non un errore. */
+const esitoVuoto = (e: EsitoApi) => e.classe === "ok" && ricercaVuota(e.data);
+
+/** "la ricerca", con la denominazione se si è ripiegato su un'altra. */
+const qualeRicerca = (denominazioni: string[], usata: string | undefined) =>
+  usata && usata !== denominazioni[0] ? `la ricerca come «${usata}» (dopo nessun risultato come «${denominazioni[0]}»)` : "la ricerca";
+
 /** Avviso in testa ai risultati quando la ricerca ha ripiegato su altre denominazioni. */
 function notaRipiego(denominazioni: string[], usata: string | undefined, data: any): string {
   if (!usata || usata === denominazioni[0]) return "";
@@ -1748,6 +1734,8 @@ server.tool(
     risultati_per_pagina: z.number().int().min(1).max(50).default(10).describe("Numero di risultati per pagina (max 50)"),
   },
   async ({ testo, ordine, pagina, risultati_per_pagina }) => {
+    // Ritentativi e timeout dentro il budget della chiamata, come dettaglio_atto.
+    const scadenza = Date.now() + BUDGET_TOOL_MS;
     try {
       const body = {
         testoRicerca: testo,
@@ -1758,8 +1746,11 @@ server.tool(
         },
       };
 
-      const data = await apiPost("/ricerca/semplice", body);
-      const formatted = formatListaAtti(data);
+      const e = await apiPostStatus("/ricerca/semplice", body, { scadenza });
+      if (e.classe !== "ok") {
+        return { content: [{ type: "text", text: ricercaFallita(e, "la ricerca") }], isError: true };
+      }
+      const formatted = formatListaAtti(e.data);
 
       return {
         content: [{ type: "text", text: limitaTesto(formatted, "Riduci `risultati_per_pagina` o restringi i criteri di ricerca.") }],
@@ -1796,6 +1787,7 @@ server.tool(
     risultati_per_pagina: z.number().int().min(1).max(50).default(10).describe("Risultati per pagina"),
   },
   async (params) => {
+    const scadenza = Date.now() + BUDGET_TOOL_MS;
     try {
       const body: Record<string, unknown> = {
         orderType: params.ordine,
@@ -1818,12 +1810,16 @@ server.tool(
 
       // tipo_atto: il valore ufficiale, poi i ripieghi se non trova nulla (es. D.M. → DECRETO).
       const denominazioni = params.tipo_atto ? denominazioniTipoAtto(params.tipo_atto) : [];
+      // Ripieghi compresi, tutto dentro il budget di tempo della chiamata.
       const cerca = (denominazioneAtto?: string) =>
-        apiPost("/ricerca/avanzata", denominazioneAtto ? { ...body, denominazioneAtto } : body);
-      const { r: data, usata } = denominazioni.length
-        ? await conRipieghi(denominazioni, cerca, ricercaVuota)
+        apiPostStatus("/ricerca/avanzata", denominazioneAtto ? { ...body, denominazioneAtto } : body, { scadenza });
+      const { r: e, usata } = denominazioni.length
+        ? await conRipieghi(denominazioni, cerca, esitoVuoto)
         : { r: await cerca(), usata: undefined };
-      const formatted = notaRipiego(denominazioni, usata, data) + formatListaAtti(data, params.data_vigenza);
+      if (e.classe !== "ok") {
+        return { content: [{ type: "text", text: ricercaFallita(e, qualeRicerca(denominazioni, usata)) }], isError: true };
+      }
+      const formatted = notaRipiego(denominazioni, usata, e.data) + formatListaAtti(e.data, params.data_vigenza);
 
       return {
         content: [{ type: "text", text: limitaTesto(formatted, "Riduci `risultati_per_pagina` o restringi i criteri di ricerca.") }],
@@ -1850,6 +1846,7 @@ server.tool(
     data_vigenza: dataApi("Facoltativa (YYYY-MM-DD). È un filtro: l'atto viene trovato solo se a quella data era già in vigore. Non cambia i riferimenti restituiti, che valgono per tutte le versioni; per il testo vigente a una data passa data_vigenza a dettaglio_atto (il riferimento restituito la include già).").optional(),
   },
   async ({ tipo_atto, numero, anno, data_vigenza }) => {
+    const scadenza = Date.now() + BUDGET_TOOL_MS;
     try {
       const denominazioni = denominazioniTipoAtto(tipo_atto);
       const body: Record<string, unknown> = {
@@ -1866,12 +1863,15 @@ server.tool(
         body.vigenza = data_vigenza;
       }
 
-      const { r: data, usata } = await conRipieghi(
+      const { r: e, usata } = await conRipieghi(
         denominazioni,
-        (denominazioneAtto) => apiPost("/ricerca/avanzata", { ...body, denominazioneAtto }),
-        ricercaVuota,
+        (denominazioneAtto) => apiPostStatus("/ricerca/avanzata", { ...body, denominazioneAtto }, { scadenza }),
+        esitoVuoto,
       );
-      const formatted = notaRipiego(denominazioni, usata, data) + formatListaAtti(data, data_vigenza);
+      if (e.classe !== "ok") {
+        return { content: [{ type: "text", text: ricercaFallita(e, qualeRicerca(denominazioni, usata)) }], isError: true };
+      }
+      const formatted = notaRipiego(denominazioni, usata, e.data) + formatListaAtti(e.data, data_vigenza);
 
       return {
         content: [{ type: "text", text: limitaTesto(formatted, "Riduci `risultati_per_pagina` o restringi i criteri di ricerca.") }],
@@ -2218,34 +2218,34 @@ server.tool(
   "atti_aggiornati",
   `Recupera la lista degli atti normativi aggiornati (modificati) in un determinato periodo. Utile per monitorare le novità normative e le modifiche recenti alla legislazione. L'intervallo non può superare i 12 mesi e i risultati sono limitati a 7000 atti. I periodi lunghi producono molti atti: scorri i risultati con 'pagina' invece di alzare 'risultati_per_pagina'.`,
   {
-    data_inizio: z.string().describe("Data inizio periodo nel formato YYYY-MM-DD"),
-    data_fine: z.string().describe("Data fine periodo nel formato YYYY-MM-DD (l'intervallo massimo consentito è 12 mesi)"),
+    data_inizio: dataApi("Data inizio periodo nel formato YYYY-MM-DD"),
+    data_fine: dataApi("Data fine periodo nel formato YYYY-MM-DD (l'intervallo massimo consentito è 12 mesi)"),
     pagina: z.number().int().min(1).default(1).describe("Numero di pagina"),
     risultati_per_pagina: z.number().int().min(1).max(50).default(10).describe("Risultati per pagina"),
   },
   async ({ data_inizio, data_fine, pagina, risultati_per_pagina }) => {
+    const scadenza = Date.now() + BUDGET_TOOL_MS;
     try {
       // L'API richiede i campi dataInizioAggiornamento/dataFineAggiornamento come
-      // timestamp ISO. Convertiamo le date (YYYY-MM-DD) coprendo l'intera giornata.
-      const toIso = (d: string, fineGiornata: boolean) =>
-        d.includes("T") ? d : `${d}T${fineGiornata ? "23:59:59.999" : "00:00:00.000"}Z`;
+      // timestamp ISO. Le date (già controllate e in AAAA-MM-GG, vedi dataApi:
+      // una data malformata dava l'errore generico di Normattiva, presentato
+      // come temporaneo) coprono l'intera giornata.
       const body = {
-        dataInizioAggiornamento: toIso(data_inizio, false),
-        dataFineAggiornamento: toIso(data_fine, true),
+        dataInizioAggiornamento: `${data_inizio}T00:00:00.000Z`,
+        dataFineAggiornamento: `${data_fine}T23:59:59.999Z`,
         paginazione: {
           paginaCorrente: pagina,
           numeroElementiPerPagina: risultati_per_pagina,
         },
       };
 
-      const data = await apiPost("/ricerca/aggiornati", body);
-
-      if (typeof data === "string") {
-        return { content: [{ type: "text", text: data }] };
+      const e = await apiPostStatus("/ricerca/aggiornati", body, { scadenza });
+      if (e.classe !== "ok") {
+        return { content: [{ type: "text", text: ricercaFallita(e, "la ricerca degli atti aggiornati") }], isError: true };
       }
 
       // L'endpoint ignora la paginazione richiesta: la applichiamo qui.
-      const pagine = impaginaLocalmente(data, pagina, risultati_per_pagina);
+      const pagine = impaginaLocalmente(e.data, pagina, risultati_per_pagina);
       if (pagina > 1 && (pagine?.listaAtti?.length ?? 0) === 0) {
         return {
           content: [{
