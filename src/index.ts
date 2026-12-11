@@ -1682,6 +1682,14 @@ function dataApi(descrizione: string) {
 // SERVER MCP
 // ============================================================================
 
+// Tetto agli elementi (chiavi e voci di array) negli argomenti di una chiamata.
+// Avviso GHSA-46jr-4wx8-v453: senza, una sola richiesta HTTP entro il limite di
+// dimensione poteva esaurire la memoria durante la validazione; l'SDK 1.32 ha
+// l'opzione ma la lascia spenta. Il tool più ricco, dettaglio_atto, ha 14
+// parametri e nessun array: 100 bastano con largo margine. Oltre, la chiamata
+// riceve un errore (isError) e il tool non parte.
+const MAX_ELEMENTI_ARGOMENTI = 100;
+
 // Il server si costruisce con una funzione: in HTTP senza sessioni ne serve uno
 // nuovo per ogni richiesta (vedi avviaHttp). Il corpo NON è rientrato di
 // proposito: le istruzioni e le descrizioni dei tool sono template literal su
@@ -1693,7 +1701,8 @@ const server = new McpServer(
     version: "1.6.0",
   },
   {
-    instructions: `Server MCP per la normativa italiana (banca dati ufficiale Normattiva). I testi restituiti sono quelli vigenti oggi; con data_vigenza, dettaglio_atto restituisce quelli vigenti alla data indicata (multivigenza), utile per fatti passati come una successione aperta prima di una riforma.
+    maxToolInputElements: MAX_ELEMENTI_ARGOMENTI,
+    instructions:`Server MCP per la normativa italiana (banca dati ufficiale Normattiva). I testi restituiti sono quelli vigenti oggi; con data_vigenza, dettaglio_atto restituisce quelli vigenti alla data indicata (multivigenza), utile per fatti passati come una successione aperta prima di una riforma.
 
 VIGENZA: ogni articolo restituito da dettaglio_atto ha una riga che dice quale versione è (es. "Testo vigente al 02/01/2024: versione in vigore dal 01/01/1991 al 02/10/2024"). Leggila sempre. Se riporta "${AVVISO_NON_VIGENTE}" o "${AVVISO_NON_VERIFICATA}", il testo è quello di oggi e NON va usato né citato come vigente alla data chiesta: dillo all'utente e indica il link di verifica. Se dice che alla data l'articolo non era ancora in vigore, è una risposta, non un errore.
 
@@ -2344,22 +2353,40 @@ function chiaveGiusta(data: string, attesa: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-const CORPO_MAX = 1_000_000; // byte: le richieste MCP vere sono di pochi kB
+// Tetto al corpo di una richiesta, in byte. Le richieste MCP vere sono di pochi
+// kB. Avvisi GHSA-f897-62hf-6gxq e GHSA-46jr-4wx8-v453: il corpo lo legge
+// questo server e lo passa già interpretato all'SDK, che in quel caso non
+// applica il suo tetto (4 MiB): il limite va messo qui, basso quanto basta.
+// Il numero di messaggi in un batch (massimo 100) lo controlla l'SDK.
+const CORPO_MAX = 64 * 1024;
+
+/** Corpo oltre CORPO_MAX: si risponde 413 senza leggerlo tutto. */
+class CorpoTroppoGrande extends Error {}
 
 function leggiCorpo(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    // Con la lunghezza dichiarata si rifiuta prima di leggere.
+    if (Number(req.headers["content-length"]) > CORPO_MAX) {
+      reject(new CorpoTroppoGrande());
+      req.resume(); // il resto si scarta senza accumularlo
+      return;
+    }
     let n = 0;
+    let troppo = false;
     const parti: Buffer[] = [];
     req.on("data", (c: Buffer) => {
+      if (troppo) return;
       n += c.length;
       if (n > CORPO_MAX) {
-        reject(new Error("corpo troppo grande"));
-        req.destroy();
+        troppo = true;
+        parti.length = 0;
+        reject(new CorpoTroppoGrande());
         return;
       }
       parti.push(c);
     });
     req.on("end", () => {
+      if (troppo) return;
       try {
         resolve(JSON.parse(Buffer.concat(parti).toString("utf8")));
       } catch {
@@ -2370,8 +2397,8 @@ function leggiCorpo(req: http.IncomingMessage): Promise<unknown> {
   });
 }
 
-function rispondi(res: http.ServerResponse, status: number, corpo: unknown): void {
-  res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(corpo));
+function rispondi(res: http.ServerResponse, status: number, corpo: unknown, header: Record<string, string> = {}): void {
+  res.writeHead(status, { "Content-Type": "application/json", ...header }).end(JSON.stringify(corpo));
 }
 
 async function avviaHttp(): Promise<void> {
@@ -2407,8 +2434,9 @@ async function avviaHttp(): Promise<void> {
     // negoziato 2025-11-25 nella initialize. Qui la si riporta all'ultima
     // supportata: è ciò che faceva la Transform Rule di Cloudflare (2026-09-02),
     // che così non serve più e non tocca le chiamate sulla rete interna.
-    // L'SDK legge gli header da `rawHeaders` (li converte in una Request web con
-    // @hono/node-server), quindi va corretto lì oltre che in `headers`.
+    // L'SDK converte la richiesta in una Request web con @hono/node-server, che
+    // legge sia `headers` (dalla 2.x per primo) sia `rawHeaders`: si corregge in
+    // entrambi.
     const versione = req.headers["mcp-protocol-version"];
     if (typeof versione === "string" && !SUPPORTED_PROTOCOL_VERSIONS.includes(versione)) {
       req.headers["mcp-protocol-version"] = LATEST_PROTOCOL_VERSION;
@@ -2421,6 +2449,11 @@ async function avviaHttp(): Promise<void> {
     try {
       corpo = await leggiCorpo(req);
     } catch (e) {
+      if (e instanceof CorpoTroppoGrande) {
+        // Come l'SDK: 413. La connessione si chiude, il resto del corpo non si legge.
+        rispondi(res, 413, { jsonrpc: "2.0", error: { code: -32000, message: `Request body too large (max ${CORPO_MAX} bytes)` }, id: null }, { Connection: "close" });
+        return;
+      }
       rispondi(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: `Parse error: ${(e as Error).message}` }, id: null });
       return;
     }
@@ -2429,6 +2462,9 @@ async function avviaHttp(): Promise<void> {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // nessuna sessione
       enableJsonResponse: true, // risposta JSON, niente stream SSE
+      // Il corpo arriva già letto (sopra): questo tetto vale solo se un domani
+      // lo leggesse l'SDK.
+      maxRequestBodySize: CORPO_MAX,
     });
     res.on("close", () => {
       transport.close().catch(() => {});
