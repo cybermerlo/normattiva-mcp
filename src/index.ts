@@ -17,11 +17,25 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { z } from "zod";
 
 // ============================================================================
 // CONFIGURAZIONE
 // ============================================================================
+
+// Versione del server, scritta in un posto solo: package.json (da build/index.js
+// è ../package.json, che c'è sia nel pacchetto npm sia nell'immagine Docker).
+// Va nella initialize e in /healthz.
+const VERSIONE: string = (() => {
+  try {
+    const v = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))?.version;
+    if (typeof v === "string" && v) return v;
+  } catch {
+    // package.json mancante o illeggibile: meglio una versione ignota che non partire
+  }
+  return "sconosciuta";
+})();
 
 const BASE_URL = "https://api.normattiva.it/t/normattiva.api";
 const BASE_URL_PRE = "https://pre.api.normattiva.it/t/normattiva.api"; // ambiente test
@@ -1698,7 +1712,7 @@ function creaServer(): McpServer {
 const server = new McpServer(
   {
     name: "normattiva",
-    version: "1.6.0",
+    version: VERSIONE,
   },
   {
     maxToolInputElements: MAX_ELEMENTI_ARGOMENTI,
@@ -2410,7 +2424,7 @@ async function avviaHttp(): Promise<void> {
     const url = (req.url || "").split("?")[0];
 
     if (url === "/healthz") {
-      rispondi(res, 200, { status: "ok", versione: "1.6.0", protezione: chiave ? "chiave" : "nessuna" });
+      rispondi(res, 200, { status: "ok", versione: VERSIONE, protezione: chiave ? "chiave" : "nessuna" });
       return;
     }
     // Chiave sbagliata, mancante o percorso sconosciuto: 404, mai 401. Un 401
@@ -2486,7 +2500,7 @@ async function avviaHttp(): Promise<void> {
 }
 
 async function main() {
-  console.error("[Normattiva MCP] Avvio server...");
+  console.error(`[Normattiva MCP] Avvio server ${VERSIONE}...`);
   console.error(`[Normattiva MCP] Endpoint API: ${API_BASE}`);
 
   if (process.argv.includes("--http")) {

@@ -22,10 +22,13 @@
  */
 import http from "node:http";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const CHIAVE = "chiave-di-prova-per-il-test-http-0123456789";
+// La versione si scrive solo in package.json: il server la legge da lì.
+const VERSIONE = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 let ok = 0;
 let ko = 0;
 function verifica(nome, condizione, dettaglio = "") {
@@ -74,7 +77,7 @@ try {
   verifica("il server parte", await pronto(BASE), srv.log());
 
   const salute = await (await fetch(`${BASE}/healthz`)).json();
-  verifica("/healthz dichiara la chiave", salute.protezione === "chiave", JSON.stringify(salute));
+  verifica("/healthz dichiara la chiave e la versione di package.json", salute.protezione === "chiave" && salute.versione === VERSIONE, JSON.stringify(salute));
 
   const initBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
   const H = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
@@ -88,7 +91,7 @@ try {
   const url = new URL(`${BASE}/mcp/${CHIAVE}`);
   const client = new Client({ name: "test-http", version: "1.0.0" });
   await client.connect(new StreamableHTTPClientTransport(url));
-  verifica("initialize con la chiave", client.getServerVersion()?.version === "1.6.0", JSON.stringify(client.getServerVersion()));
+  verifica("initialize con la chiave, versione di package.json", client.getServerVersion()?.version === VERSIONE, JSON.stringify(client.getServerVersion()));
   const { tools } = await client.listTools();
   verifica("8 tool", tools.length === 8, `(${tools.length})`);
   const col = await client.callTool({ name: "collezioni_predefinite", arguments: {} });
