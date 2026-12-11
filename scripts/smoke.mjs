@@ -28,6 +28,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // portare l'avviso esplicito. Mai il testo di oggi spacciato per storico, come
 // fino alla 1.5.0 (le tre richieste qui sotto lo mostravano il 16/11/2026).
 const AVVISO = (t) => t.includes("TESTO NON VIGENTE ALLA DATA RICHIESTA") || t.includes("VIGENZA NON VERIFICATA");
+// Un caso di vigenza passa con l'avviso solo se il testo storico è mancato per
+// un guasto passeggero di Normattiva: errore temporaneo, blocco anti-bot, tempo
+// esaurito. Gli altri motivi (per URN «un altro articolo», URN non riconosciuta,
+// articolo non restituito, versione che non comprende la data...) vogliono dire
+// che l'API è cambiata, ed è proprio ciò che questi casi devono scoprire.
+const MOTIVO_AVVISO = /non è riuscito \((.{0,200})/s;
+const AVVISO_PASSEGGERO = (t) =>
+  AVVISO(t) && /^(?:errore temporaneo di Normattiva|richieste bloccate dalla protezione anti-bot|tempo a disposizione esaurito)/.test(MOTIVO_AVVISO.exec(t)?.[1] ?? "");
 
 const CASI = [
   {
@@ -56,27 +64,27 @@ const CASI = [
     nome: "vigenza: TUS art. 48 al 2024-01-02 senza il D.Lgs. 139/2024",
     tool: "dettaglio_atto",
     args: { nome_codice: "testo unico successioni", articolo: 48, data_vigenza: "2024-01-02" },
-    attendi: (t) => AVVISO(t) || (!t.includes("18 SETTEMBRE 2024") && t.includes("Testo vigente al 02/01/2024") && t.includes("Gli ufficiali dello stato civile devono trasmettere")),
+    attendi: (t) => AVVISO_PASSEGGERO(t) || (!t.includes("18 SETTEMBRE 2024") && t.includes("Testo vigente al 02/01/2024") && t.includes("Gli ufficiali dello stato civile devono trasmettere")),
   },
   {
     nome: "vigenza: D.P.R. 131/1986 art. 48 al 2024-01-02 senza il D.Lgs. 139/2024",
     tool: "dettaglio_atto",
     args: { nome_codice: "dpr 131", articolo: 48, data_vigenza: "2024-01-02" },
-    attendi: (t) => AVVISO(t) || (!t.includes("secondo quanto previsto dal medesimo articolo 46") && t.includes("Testo vigente al 02/01/2024")),
+    attendi: (t) => AVVISO_PASSEGGERO(t) || (!t.includes("secondo quanto previsto dal medesimo articolo 46") && t.includes("Testo vigente al 02/01/2024")),
   },
   {
     // Riforma Cartabia (D.Lgs. 10 ottobre 2022, n. 149): al 2022-01-01 i termini erano di novanta giorni.
     nome: "vigenza: c.p.c. art. 163-bis al 2022-01-01, prima della Cartabia",
     tool: "dettaglio_atto",
     args: { nome_codice: "c.p.c.", articolo: 163, estensione: "bis", data_vigenza: "2022-01-01" },
-    attendi: (t) => AVVISO(t) || (!t.includes("10 OTTOBRE 2022") && t.includes("novanta giorni") && t.includes("Testo vigente al 01/01/2022")),
+    attendi: (t) => AVVISO_PASSEGGERO(t) || (!t.includes("10 OTTOBRE 2022") && t.includes("novanta giorni") && t.includes("Testo vigente al 01/01/2022")),
   },
   {
     // Art. 183-bis c.p.c. introdotto nel 2014: al 2000 Normattiva risponde «NON ANCORA ESISTENTE O VIGENTE».
     nome: "vigenza: articolo non ancora in vigore alla data (c.p.c. 183-bis al 2000)",
     tool: "dettaglio_atto",
     args: { nome_codice: "c.p.c.", articolo: 183, estensione: "bis", data_vigenza: "2000-01-01" },
-    attendi: (t) => AVVISO(t) || t.includes("non era ancora in vigore"),
+    attendi: (t) => AVVISO_PASSEGGERO(t) || t.includes("non era ancora in vigore"),
   },
   {
     nome: "art. 575 c.p. (codice in allegato 1)",
@@ -148,14 +156,14 @@ const CASI = [
     nome: "decimale: vigenza del 25-octies.1 D.Lgs. 231/2001 al 2022-06-01 (URN col decimale)",
     tool: "dettaglio_atto",
     args: { nome_codice: "231/2001", articolo: 25, estensione: "octies", decimale: 1, data_vigenza: "2022-06-01" },
-    attendi: (t) => AVVISO(t) || (t.includes("Art. 25-octies.1") && t.includes("Testo vigente al 01/06/2022") && !t.toLowerCase().includes("trasferimento fraudolento")),
+    attendi: (t) => AVVISO_PASSEGGERO(t) || (t.includes("Art. 25-octies.1") && t.includes("Testo vigente al 01/06/2022") && !t.toLowerCase().includes("trasferimento fraudolento")),
   },
   {
     // Al 2010 il 270-quinquies (base) c'era già, il 270-quinquies.1 no.
     nome: "decimale: 270-quinquies.1 c.p. al 2010 non ancora in vigore",
     tool: "dettaglio_atto",
     args: { nome_codice: "c.p.", articolo: 270, estensione: "quinquies", decimale: 1, data_vigenza: "2010-01-01" },
-    attendi: (t) => AVVISO(t) || (t.includes("non era ancora in vigore") && t.includes("270-quinquies.1")),
+    attendi: (t) => AVVISO_PASSEGGERO(t) || (t.includes("non era ancora in vigore") && t.includes("270-quinquies.1")),
   },
   {
     // Articolo oltre il tetto (~37.000 caratteri di testo e ~15.500 di note
@@ -257,7 +265,11 @@ async function main() {
         dettaglio = `risposta di ${testo.length} char: oltre il limite di dimensione di un tool result`;
       } else if (!caso.attendi(testo)) {
         esito = "FAIL";
-        dettaglio = `contenuto inatteso: ${testo.slice(0, 140).replace(/\n/g, " ")}…`;
+        // Con un avviso, il motivo dice più dell'intestazione.
+        const motivo = AVVISO(testo) ? MOTIVO_AVVISO.exec(testo)?.[1] : undefined;
+        dettaglio = motivo
+          ? `avviso per un motivo che non è un guasto passeggero: ${motivo.replace(/\s+/g, " ")}…`
+          : `contenuto inatteso: ${testo.slice(0, 140).replace(/\n/g, " ")}…`;
       }
     } catch (e) {
       esito = "FAIL";

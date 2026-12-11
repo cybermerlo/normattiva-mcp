@@ -239,8 +239,12 @@ letti parte per parte seguendo le istruzioni della risposta;
 `npm run smoke` prova contro l'API reale TUS art. 48 e D.P.R. 131/1986 art. 48 al
 2024-01-02, c.p.c. art. 163-bis al 2022-01-01 e 183-bis al 2000-01-01, e per i
 decimali D.Lgs. 231/2001 art. 25-octies.1 al 2022-06-01 e c.p. art. 270-quinquies.1
-al 2010 (non ancora in vigore); `npm run smoke -- decimale parti` lancia solo i
-casi il cui nome contiene una delle parole, per provare con poche chiamate;
+al 2010 (non ancora in vigore). Questi casi passano con l'avviso solo se il
+testo storico è mancato per un guasto passeggero (errore temporaneo, blocco
+anti-bot, tempo esaurito): con un altro motivo, come «un altro articolo» per
+URN, l'API è cambiata e lo smoke fallisce. `npm run smoke -- decimale parti`
+lancia solo i casi il cui nome contiene una delle parole, per provare con poche
+chiamate;
 `npm run valida-corpi` controlla ogni settimana che la URN di ogni voce della
 tabella sia riconosciuta.
 
