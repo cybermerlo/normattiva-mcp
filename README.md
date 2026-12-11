@@ -140,7 +140,7 @@ dettaglio_atto(nome_codice="testo unico successioni", articolo=48, data_vigenza=
   (predefinita 8000). Senza `MCP_URL_TOKEN` l'endpoint è `/mcp` e resta aperto: solo per le prove.
   Un header `MCP-Protocol-Version` che l'SDK non conosce (es. `2026-07-28` dei client Claude
   recenti) viene riportato all'ultima versione supportata. Per gli avvisi GHSA-f897-62hf-6gxq e
-  GHSA-46jr-4wx8-v453 dell'SDK (1.32.2) il corpo di una richiesta ha un tetto di 64 KiB (oltre:
+  GHSA-46jr-4wx8-v453 dell'SDK (1.32.2) il corpo di una richiesta ha un tetto di 256 KiB (oltre:
   413) e gli argomenti di una chiamata al massimo 100 elementi (`maxToolInputElements`): l'SDK
   da solo non li applica, perché il corpo lo legge il server e l'opzione è spenta per default.
   Test: `npm run test-http`, senza rete.

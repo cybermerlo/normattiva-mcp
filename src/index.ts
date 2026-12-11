@@ -669,7 +669,7 @@ type ArticoloResult =
  * riportano i testi richiamati e possono pesare quanto l'articolo. Dalla PR #2.
  */
 function separaNote(html: string): { articolo: string; note: string } {
-  const apertura = /<div\b[^>]*\bclass\s*=\s*["'][^"']*\bnote-akn\b[^"']*["'][^>]*>/gi;
+  const apertura = /<div\b[^>]*\bclass\s*=\s*["'](?:[^"']*\s)?note-akn(?:\s[^"']*)?["'][^>]*>/gi;
   let articolo = "";
   let note = "";
   let da = 0;
@@ -710,7 +710,7 @@ function extractArticolo(html: string, idArticolo?: number): { label: string; te
   const sep = separaNote(html);
   const conNote = (label: string, testo: string) => {
     const note = sep.note ? htmlToText(sep.note) : "";
-    return note ? { label, testo: `${testo}\n\n${note}`, inizioNote: testo.length } : { label, testo };
+    return note ? { label, testo: testo ? `${testo}\n\n${note}` : note, inizioNote: testo.length } : { label, testo };
   };
 
   if (hasAkn) {
@@ -2079,6 +2079,36 @@ server.tool(
     });
     const bad = (t: string) => ({ content: [{ type: "text" as const, text: t }], isError: true });
     try {
+      // Parametri dell'articolo, controllati prima di interrogare Normattiva.
+      // Decimale (452-bis.1): dal parametro o in coda all'estensione ("bis.1").
+      const sep = estensioneArg ? separaDecimale(estensioneArg) : { estensione: "", decimale: undefined };
+      const estensione = sep.estensione || undefined;
+      if (decimaleArg != null && sep.decimale != null && decimaleArg !== sep.decimale) {
+        return bad(`'decimale'=${decimaleArg} contraddice l'estensione '${estensioneArg}': indica il decimale una volta sola.`);
+      }
+      const decimale = decimaleArg ?? sep.decimale;
+      if (parte != null && articolo == null) {
+        return bad("'parte' richiede anche 'articolo': divide in parti un singolo articolo troppo lungo (la risposta dice come chiedere il seguito).");
+      }
+      if (decimale != null) {
+        if (articolo == null) return bad("'decimale' richiede anche 'articolo' (es. articolo=452, estensione='bis', decimale=1 per l'art. 452-bis.1).");
+        if (!Number.isInteger(decimale) || decimale < 1 || decimale > DECIMALE_MAX) return bad(`'decimale' deve essere un intero da 1 a ${DECIMALE_MAX}.`);
+      }
+
+      // Estensione dell'articolo (-bis, -ter, ...) -> campo sottoArticolo dell'API.
+      let sottoArt: number | undefined;
+      if (estensione) {
+        if (articolo == null) return bad("'estensione' richiede anche 'articolo' (es. articolo=609, estensione='bis').");
+        const s = SOTTO_ARTICOLO[normalizzaEstensione(estensione)];
+        if (!s) {
+          const decimali = /^\d+$/.test(estensione.trim()) ? ` Per un articolo decimale (es. ${articolo}.${estensione.trim()}) usa decimale=${estensione.trim()}.` : "";
+          return bad(`Estensione '${estensione}' non riconosciuta. Valori supportati: ${Object.keys(SOTTO_ARTICOLO).join(", ")}.${decimali}`);
+        }
+        sottoArt = s;
+      }
+      // Un decimale senza estensione (601.1) va con l'articolo base: sottoArticolo 1.
+      if (decimale != null && sottoArt == null) sottoArt = 1;
+
       // Identificazione dell'atto: nome_codice (mappa cablata) oppure resolveAtto.
       let cr: string;
       let dg: string;
@@ -2112,35 +2142,6 @@ server.tool(
       const corpoNota = corpo?.nota;
       const dove = corpoNome ? `in "${corpoNome}"` : `per l'atto ${cr} (dataGU ${dg})`;
       const diAtto = corpoNome ? `di "${corpoNome}"` : `dell'atto ${cr} (dataGU ${dg})`;
-
-      // Decimale (452-bis.1): dal parametro o in coda all'estensione ("bis.1").
-      const sep = estensioneArg ? separaDecimale(estensioneArg) : { estensione: "", decimale: undefined };
-      const estensione = sep.estensione || undefined;
-      if (decimaleArg != null && sep.decimale != null && decimaleArg !== sep.decimale) {
-        return bad(`'decimale'=${decimaleArg} contraddice l'estensione '${estensioneArg}': indica il decimale una volta sola.`);
-      }
-      const decimale = decimaleArg ?? sep.decimale;
-      if (parte != null && articolo == null) {
-        return bad("'parte' richiede anche 'articolo': divide in parti un singolo articolo troppo lungo (la risposta dice come chiedere il seguito).");
-      }
-      if (decimale != null) {
-        if (articolo == null) return bad("'decimale' richiede anche 'articolo' (es. articolo=452, estensione='bis', decimale=1 per l'art. 452-bis.1).");
-        if (!Number.isInteger(decimale) || decimale < 1 || decimale > DECIMALE_MAX) return bad(`'decimale' deve essere un intero da 1 a ${DECIMALE_MAX}.`);
-      }
-
-      // Estensione dell'articolo (-bis, -ter, ...) -> campo sottoArticolo dell'API.
-      let sottoArt: number | undefined;
-      if (estensione) {
-        if (articolo == null) return bad("'estensione' richiede anche 'articolo' (es. articolo=609, estensione='bis').");
-        const s = SOTTO_ARTICOLO[normalizzaEstensione(estensione)];
-        if (!s) {
-          const decimali = /^\d+$/.test(estensione.trim()) ? ` Per un articolo decimale (es. ${articolo}.${estensione.trim()}) usa decimale=${estensione.trim()}.` : "";
-          return bad(`Estensione '${estensione}' non riconosciuta. Valori supportati: ${Object.keys(SOTTO_ARTICOLO).join(", ")}.${decimali}`);
-        }
-        sottoArt = s;
-      }
-      // Un decimale senza estensione (601.1) va con l'articolo base: sottoArticolo 1.
-      if (decimale != null && sottoArt == null) sottoArt = 1;
 
       // dataVigenza NON si invia: dettaglio-atto la ignora e restituisce sempre il
       // testo di oggi. La data si applica dopo, articolo per articolo (allaData).
@@ -2569,12 +2570,15 @@ function chiaveGiusta(data: string, attesa: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-// Tetto al corpo di una richiesta, in byte. Le richieste MCP vere sono di pochi
-// kB. Avvisi GHSA-f897-62hf-6gxq e GHSA-46jr-4wx8-v453: il corpo lo legge
-// questo server e lo passa già interpretato all'SDK, che in quel caso non
-// applica il suo tetto (4 MiB): il limite va messo qui, basso quanto basta.
-// Il numero di messaggi in un batch (massimo 100) lo controlla l'SDK.
-const CORPO_MAX = 64 * 1024;
+// Tetto al corpo di una richiesta, in byte. Avvisi GHSA-f897-62hf-6gxq e
+// GHSA-46jr-4wx8-v453: il corpo lo legge questo server e lo passa già
+// interpretato all'SDK, che in quel caso non applica il suo tetto (4 MiB): il
+// limite va messo qui, basso quanto basta. Le richieste MCP vere sono di pochi
+// kB; 256 KiB lasciano margine ai metadati del client nella initialize (la
+// specifica ammette anche icone) e sono un sedicesimo del default dell'SDK. Il
+// corpo si legge solo con la chiave giusta nell'indirizzo. Il numero di
+// messaggi in un batch (massimo 100) lo controlla l'SDK.
+const CORPO_MAX = 256 * 1024;
 
 /** Corpo oltre CORPO_MAX: si risponde 413 senza leggerlo tutto. */
 class CorpoTroppoGrande extends Error {}

@@ -12,7 +12,7 @@
  *  - con la chiave giusta: initialize, elenco dei tool e una chiamata vera;
  *  - l'header `MCP-Protocol-Version: 2026-07-28` accettato (riportato all'ultima
  *    versione supportata), come faceva la Transform Rule di Cloudflare;
- *  - corpo oltre 64 KiB rifiutato con 413 e argomenti con più di 100 elementi
+ *  - corpo oltre 256 KiB rifiutato con 413 e argomenti con più di 100 elementi
  *    rifiutati senza eseguire il tool (avvisi GHSA-f897-62hf-6gxq e
  *    GHSA-46jr-4wx8-v453 dell'SDK);
  *  - due client in parallelo senza interferenze;
@@ -108,13 +108,17 @@ try {
 
   // Avvisi GHSA-f897-62hf-6gxq e GHSA-46jr-4wx8-v453: tetto al corpo (letto dal
   // server, quindi non coperto dall'SDK) e agli elementi degli argomenti.
-  const grande = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: { _meta: { x: "x".repeat(100 * 1024) } } });
+  const grande = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: { _meta: { x: "x".repeat(300 * 1024) } } });
   const r413 = await fetch(`${BASE}/mcp/${CHIAVE}`, { method: "POST", headers: H, body: grande });
-  verifica("corpo oltre 64 KiB → 413", r413.status === 413, `(status ${r413.status})`);
+  verifica("corpo oltre 256 KiB → 413", r413.status === 413, `(status ${r413.status})`);
   // Senza Content-Length (chunked) il tetto scatta mentre si legge.
   const aPezzi = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(grande)); c.close(); } });
   const r413b = await fetch(`${BASE}/mcp/${CHIAVE}`, { method: "POST", headers: H, body: aPezzi, duplex: "half" });
-  verifica("corpo oltre 64 KiB senza Content-Length → 413", r413b.status === 413, `(status ${r413b.status})`);
+  verifica("corpo oltre 256 KiB senza Content-Length → 413", r413b.status === 413, `(status ${r413b.status})`);
+  // Una initialize grossa ma lecita (metadati del client) passa.
+  const initGrossa = JSON.stringify({ jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0", icons: [{ src: `data:image/png;base64,${"A".repeat(120 * 1024)}`, mimeType: "image/png" }] } } });
+  const rGrossa = await fetch(`${BASE}/mcp/${CHIAVE}`, { method: "POST", headers: H, body: initGrossa });
+  verifica("initialize da 120 KiB (icona nei metadati del client) → accettata", rGrossa.status === 200, `(status ${rGrossa.status})`);
   const cElem = new Client({ name: "test-elementi", version: "1.0.0" });
   await cElem.connect(new StreamableHTTPClientTransport(url));
   const troppi = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`k${i}`, i]));

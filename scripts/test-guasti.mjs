@@ -295,6 +295,11 @@ async function main() {
   r = await chiama({ nome_codice: "TUB", articolo: 114, estensione: "1" });
   verifica("estensione '1' → non riconosciuta, con l'invito a usare decimale=1", r.errore && r.testo.includes("non riconosciuta") && r.testo.includes("decimale=1"), corto(r));
   verifica("errori di parametro sui decimali: nessuna richiesta a Normattiva", richieste.length === primaDec, `${richieste.length - primaDec} richieste`);
+  // I parametri dell'articolo si controllano prima di cercare l'atto.
+  const primaRic = ricerche.length;
+  r = await chiama({ tipo_atto: "LEGGE", numero: 4242, anno: 1990, articolo: 22, estensione: "bis.0" });
+  verifica("parametro sbagliato con tipo+numero+anno → errore senza cercare l'atto",
+    r.errore && r.testo.includes("'decimale' deve essere un intero") && ricerche.length === primaRic && richieste.length === primaDec, `${ricerche.length - primaRic} ricerche: ${corto(r)}`);
 
   // --- Articolo oltre il tetto (40.000 caratteri): parti e note --------------------
   //
