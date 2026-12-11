@@ -31,6 +31,8 @@
  *    budget di tempo rispettato anche con i ripieghi; date di atti_aggiornati
  *    controllate prima di interrogare l'API;
  *  - testo_completo: niente testo troncato spacciato per completo;
+ *  - articoli decimali (452-bis.1, 601.1): campo sottoArticolo1, etichette, URN
+ *    della versione storica col decimale, mai la versione di un altro articolo;
  *  - vigenza: dettaglio-atto ignora la data e restituisce il testo di oggi
  *    (verificato il 16/11/2026); il testo storico arriva da dettaglio-atto-urn
  *    con !vig=, e se non arriva il testo di oggi esce con l'avviso, mai con la
@@ -53,7 +55,7 @@ const ATTO_NON_TROVATO = { status: 404, body: { message: "Atto non trovato", cod
 const inesistente = (b) => ({
   status: 404,
   body: {
-    message: `dataPubblicazioneGazzetta:Sat Jan 01 00:00:00 CET 2000 codiceRedazionale:${b.codiceRedazionale} idArticolo:${b.idArticolo} idSottoArticolo:${b.sottoArticolo ?? 1} idSottoArticolo1:null flagTipoArticolo:${b.flagTipoArticolo}`,
+    message: `dataPubblicazioneGazzetta:Sat Jan 01 00:00:00 CET 2000 codiceRedazionale:${b.codiceRedazionale} idArticolo:${b.idArticolo} idSottoArticolo:${b.sottoArticolo ?? 1} idSottoArticolo1:${b.sottoArticolo1 ?? null} flagTipoArticolo:${b.flagTipoArticolo}`,
     code: null,
   },
 });
@@ -102,14 +104,15 @@ const attoSenzaTesto = {
 // Atti noti con la loro data GU: con un'altra data l'API risponde «Atto non trovato».
 const DATE_GU = { "090G0294": "1990-08-18" };
 
-// Copione: chiave "codice|idArticolo|flag|sottoArticolo" → risposte in sequenza
-// (l'ultima si ripete). Senza copione: 404 specifico, come l'API per un articolo inesistente.
+// Copione: chiave "codice|idArticolo|flag|sottoArticolo|sottoArticolo1" → risposte in
+// sequenza (l'ultima si ripete). Senza copione: 404 specifico, come l'API per un
+// articolo inesistente. sottoArticolo1 individua i decimali: 20 = ".1", 30 = ".2".
 const copione = new Map();
 const chiamate = new Map();
 const ultimoCorpo = new Map();
 const richieste = []; // tutte le richieste a dettaglio-atto
 const ricerche = [];
-const k = (codice, id, flag, sotto) => `${codice}|${id ?? ""}|${flag ?? ""}|${sotto ?? ""}`;
+const k = (codice, id, flag, sotto, sotto1) => `${codice}|${id ?? ""}|${flag ?? ""}|${sotto ?? ""}|${sotto1 ?? ""}`;
 const imposta = (chiave, ...risposte) => { copione.set(chiave, risposte); chiamate.set(chiave, 0); };
 const conta = (chiave) => chiamate.get(chiave) ?? 0;
 const sospese = new Set();
@@ -132,7 +135,7 @@ const server = http.createServer((req, res) => {
     let r;
     if (req.url.endsWith("/atto/dettaglio-atto")) {
       richieste.push(body);
-      const chiave = k(body.codiceRedazionale, body.idArticolo, body.flagTipoArticolo, body.sottoArticolo);
+      const chiave = k(body.codiceRedazionale, body.idArticolo, body.flagTipoArticolo, body.sottoArticolo, body.sottoArticolo1);
       chiamate.set(chiave, conta(chiave) + 1);
       ultimoCorpo.set(chiave, body);
       const seq = copione.get(chiave);
@@ -257,6 +260,37 @@ async function main() {
   r = await chiama({ nome_codice: "codice civile", articolo: 2043, estensione: "bis" });
   verifica("2043-bis inesistente → non trovato, una richiesta",
     r.errore && r.testo.includes("non trovato") && conta(k(CC, 2043, 2, 2)) === 1, `${conta(k(CC, 2043, 2, 2))} chiamate: ${corto(r)}`);
+
+  // --- Articoli decimali (sottoArticolo1: 20 = ".1", 30 = ".2") ------------------
+
+  imposta(k(CP, 452, 1, 2, 20), artAllegato("452-bis.1", "(Commercio di prodotti inquinanti)."));
+  r = await chiama({ nome_codice: "c.p.", articolo: 452, estensione: "bis", decimale: 1 });
+  verifica("452-bis.1 con decimale=1 → sottoArticolo 2 + sottoArticolo1 20, etichetta completa",
+    !r.errore && r.testo.includes("**Art. 452-bis.1**") && r.testo.includes("prodotti inquinanti") && conta(k(CP, 452, 1, 2, 20)) === 1, corto(r));
+  imposta(k(CP, 635, 1, 4, 20), artAllegato("635-quater.1", "(Detenzione, diffusione e installazione abusiva)."));
+  r = await chiama({ nome_codice: "c.p.", articolo: 635, estensione: "quater.1" });
+  verifica("estensione 'quater.1' → decimale 1", !r.errore && r.testo.includes("**Art. 635-quater.1**") && conta(k(CP, 635, 1, 4, 20)) === 1, corto(r));
+  // Metadati del c.p. come li dà l'API (per la URN), e la versione del 601.1 di oggi.
+  const META_CP = { tipoProvvedimentoDescrizione: "REGIO DECRETO", annoProvvedimento: 1930, meseProvvedimento: 10, giornoProvvedimento: 19, numeroProvvedimento: 1398, annoGU: 1930, meseGU: 10, giornoGU: 26 };
+  imposta(k(CP, 601, 1, 1, 20), artAllegato("601.1", "(Approfittamento della vittima di riduzione in schiavitù).", { ...META_CP, ...vig("20260716") }));
+  r = await chiama({ nome_codice: "c.p.", articolo: 601, decimale: 1 });
+  verifica("601.1 senza estensione → sottoArticolo 1 + sottoArticolo1 20", !r.errore && r.testo.includes("**Art. 601.1**") && conta(k(CP, 601, 1, 1, 20)) === 1, corto(r));
+  const D231 = "001G0293";
+  imposta(k(D231, 25, 0, 8, 30), artAkn("25-octies.2", "Delitti in materia di prova."));
+  r = await chiama({ nome_codice: "231/2001", articolo: 25, estensione: "octies", decimale: 2 });
+  verifica("25-octies.2 nel corpo dell'atto (AKN) → sottoArticolo1 30", !r.errore && r.testo.includes("**Art. 25-octies.2**") && conta(k(D231, 25, 0, 8, 30)) === 1, corto(r));
+  r = await chiama({ nome_codice: "c.p.", articolo: 734, decimale: 3 });
+  verifica("decimale inesistente (404 specifico) → non trovato, una richiesta, senza la numerazione del c.p.",
+    r.errore && r.testo.includes("Articolo 734.3 non trovato") && r.testo.includes("Verifica il numero e il decimale") && !r.testo.includes("ESISTE") &&
+      !r.testo.includes("734 (oltre") && conta(k(CP, 734, 1, 1, 40)) === 1, `${conta(k(CP, 734, 1, 1, 40))} chiamate: ${corto(r)}`);
+  const primaDec = richieste.length;
+  r = await chiama({ nome_codice: "c.p.", decimale: 1 });
+  verifica("decimale senza articolo → errore di parametro", r.errore && r.testo.includes("'decimale' richiede anche 'articolo'"), corto(r));
+  r = await chiama({ nome_codice: "c.p.", articolo: 452, estensione: "bis.2", decimale: 1 });
+  verifica("decimale in contraddizione con l'estensione → errore di parametro", r.errore && r.testo.includes("contraddice"), corto(r));
+  r = await chiama({ nome_codice: "TUB", articolo: 114, estensione: "1" });
+  verifica("estensione '1' → non riconosciuta, con l'invito a usare decimale=1", r.errore && r.testo.includes("non riconosciuta") && r.testo.includes("decimale=1"), corto(r));
+  verifica("errori di parametro sui decimali: nessuna richiesta a Normattiva", richieste.length === primaDec, `${richieste.length - primaDec} richieste`);
 
   // Atto senza numerazione nota, articolo sempre in errore → errore temporaneo. Anche
   // con l'art. 1 in cache (vista di default): il riscontro sull'art. 1 non c'è più.
@@ -526,6 +560,51 @@ async function main() {
   r = await chiama({ codice_redazionale: "TEST0037", data_gu: guDi(37), testo_completo: true });
   verifica("testo_completo senza data: fine già passata → invito a verificare, non 'il testo cambia'",
     !r.errore && r.testo.includes("verifica che sia ancora il testo vigente") && !r.testo.includes("il testo cambia"), r.testo.slice(0, 600));
+
+  // --- Vigenza degli articoli decimali --------------------------------------------
+  //
+  // Il decimale va in coda alla URN (~art270quinquies.1, verificato l'11/12/2026).
+  // Se la risposta per URN è di un altro articolo (il 270-quinquies col decimale
+  // perso, o il 601 per il 601.1, come fa Normattiva senza estensione), quel testo
+  // non deve MAI passare per la versione storica dell'articolo chiesto.
+  imposta(k(CP, 270, 1, 5, 20), artAllegato("270-quinquies.1", "(Finanziamento di condotte con finalità di terrorismo). testo di oggi", { ...META_CP, ...vig("20160824") }));
+  const urn270 = (data) => `urn:nir:stato:regio.decreto:1930-10-19;1398:1~art270quinquies.1!vig=${data}`;
+  impostaUrn(urn270("2015-06-01"), artAllegato("270-quinquies", "(Addestramento ad attività con finalità di terrorismo anche internazionale).", { ...META_CP, ...vig("20150220", "20160823") }));
+  r = await chiama({ nome_codice: "c.p.", articolo: 270, estensione: "quinquies", decimale: 1, data_vigenza: "2015-06-01" });
+  verifica("decimale alla data: la URN ha il decimale in coda", contaUrn(urn270("2015-06-01")) === 1, JSON.stringify(urnRichieste.slice(-2)));
+  verifica("decimale alla data: la versione storica del 270-quinquies NON passa per quella del 270-quinquies.1",
+    !r.errore && r.testo.includes(AVVISO) && r.testo.includes("un altro articolo") && r.testo.includes("testo di oggi") && !r.testo.includes("Addestramento"), r.testo.slice(0, 900));
+  verifica("decimale alla data: nessun link alla URN che dà l'altro articolo",
+    !r.testo.includes(urn270("2015-06-01")) && r.testo.includes("normattiva.it (testo multivigente)"), r.testo.slice(0, 900));
+  impostaUrn(urn270("2010-01-01"), nonAncoraVigente("Codice Penale-art. 270 quinquies.1", "20160823", META_CP));
+  r = await chiama({ nome_codice: "c.p.", articolo: 270, estensione: "quinquies", decimale: 1, data_vigenza: "2010-01-01" });
+  verifica("decimale non ancora in vigore alla data → detto, con la decorrenza, senza il testo di oggi",
+    !r.errore && r.testo.includes("non era ancora in vigore") && r.testo.includes("art. 270-quinquies.1") && r.testo.includes("24/08/2016") && !r.testo.includes("testo di oggi"), corto(r));
+
+  // Versione storica giusta (AKN, corpo dell'atto): 25-octies.1 D.Lgs. 231/2001 al 2022.
+  const META_231 = { tipoProvvedimentoDescrizione: "DECRETO LEGISLATIVO", annoProvvedimento: 2001, meseProvvedimento: 6, giornoProvvedimento: 8, numeroProvvedimento: 231, annoGU: 2001, meseGU: 6, giornoGU: 19 };
+  imposta(k(D231, 25, 0, 8, 20), artAkn("25-octies.1", "testo di oggi, con il trasferimento fraudolento di valori", { ...META_231, ...vig("20231010") }));
+  const urn25 = "urn:nir:stato:decreto.legislativo:2001-06-08;231~art25octies.1!vig=2022-06-01";
+  impostaUrn(urn25, artAkn("25-octies.1", "testo del 2022 sugli strumenti di pagamento diversi dai contanti", { ...META_231, ...vig("20211214", "20231009") }));
+  r = await chiama({ nome_codice: "231/2001", articolo: 25, estensione: "octies", decimale: 1, data_vigenza: "2022-06-01" });
+  verifica("decimale alla data: versione storica dello stesso articolo accettata",
+    !r.errore && r.testo.includes("testo del 2022") && !r.testo.includes("trasferimento fraudolento") && !r.testo.includes(AVVISO) &&
+      r.testo.includes("Testo vigente al 01/06/2022: versione in vigore dal 14/12/2021 al 09/10/2023") && r.testo.includes(urn25), corto(r));
+
+  // Decimale senza estensione: per URN Normattiva dà l'articolo base (601 per il 601.1).
+  // Il testo di oggi del 601.1 (in vigore dal 16/07/2026) è quello impostato sopra.
+  const urn601 = "urn:nir:stato:regio.decreto:1930-10-19;1398:1~art601.1!vig=2020-01-01";
+  impostaUrn(urn601, artAllegato(601, "(Tratta di persone). testo dell'art. 601", { ...META_CP, ...vig("20160315", "20260715") }));
+  r = await chiama({ nome_codice: "c.p.", articolo: 601, decimale: 1, data_vigenza: "2020-01-01" });
+  verifica("601.1 alla data: la versione storica del 601 NON passa per quella del 601.1",
+    contaUrn(urn601) === 1 && !r.errore && r.testo.includes(AVVISO) && r.testo.includes("un altro articolo") && !r.testo.includes("testo dell'art. 601"), corto(r));
+
+  // Testo di oggi vuoto: il riscontro si fa sul decimale chiesto (non c'è l'etichetta di oggi).
+  imposta(k("TEST0038", 3, 0, 2, 20), { status: 200, body: { code: null, message: null, success: true, data: { atto: { titolo: "ATTO DI PROVA", articoloHtml: "<div></div>", ...meta(38) } } } });
+  impostaUrn(urnDi(38, "3bis.1"), artAkn("3-bis", "testo storico del 3-bis", { ...meta(38), ...vig("20120101", "20191231") }));
+  r = await chiama({ codice_redazionale: "TEST0038", data_gu: guDi(38), articolo: 3, estensione: "bis", decimale: 1, data_vigenza: "2015-01-01" });
+  verifica("testo di oggi vuoto + decimale: il 3-bis per URN NON passa per il 3-bis.1",
+    contaUrn(urnDi(38, "3bis.1")) === 1 && !r.errore && r.testo.includes("un altro articolo") && !r.testo.includes("testo storico del 3-bis"), corto(r));
 
   // --- Ricerche e tipo_atto ------------------------------------------------------
 

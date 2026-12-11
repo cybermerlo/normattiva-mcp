@@ -121,11 +121,39 @@ const CASI = [
     attendi: (t) => t.toLowerCase().includes("non riconosciuto"),
   },
   {
-    nome: "errore: estensione non supportata (decimale)",
+    nome: "errore: estensione non riconosciuta (invito a usare decimale)",
     tool: "dettaglio_atto",
     args: { nome_codice: "TUB", articolo: 114, estensione: "1" },
     erroreAtteso: true,
-    attendi: (t) => t.toLowerCase().includes("estensione"),
+    attendi: (t) => t.toLowerCase().includes("estensione") && t.includes("decimale=1"),
+  },
+  // Articoli decimali: campo sottoArticolo1 dell'API (20 = ".1", 30 = ".2").
+  {
+    nome: "decimale: art. 270-quinquies.1 c.p. (allegato, decimale=1)",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "c.p.", articolo: 270, estensione: "quinquies", decimale: 1 },
+    attendi: (t) => t.includes("Art. 270-quinquies.1") && t.toLowerCase().includes("finanziamento di condotte"),
+  },
+  {
+    nome: "decimale: art. 25-octies.1 D.Lgs. 231/2001 (corpo dell'atto, estensione 'octies.1')",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "231/2001", articolo: 25, estensione: "octies.1" },
+    attendi: (t) => t.includes("Art. 25-octies.1") && t.toLowerCase().includes("strumenti di pagamento diversi dai contanti"),
+  },
+  {
+    // La versione storica di un decimale si chiede con la URN "~art25octies.1":
+    // al 2022 il 25-octies.1 non parlava ancora di trasferimento fraudolento di valori.
+    nome: "decimale: vigenza del 25-octies.1 D.Lgs. 231/2001 al 2022-06-01 (URN col decimale)",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "231/2001", articolo: 25, estensione: "octies", decimale: 1, data_vigenza: "2022-06-01" },
+    attendi: (t) => AVVISO(t) || (t.includes("Art. 25-octies.1") && t.includes("Testo vigente al 01/06/2022") && !t.toLowerCase().includes("trasferimento fraudolento")),
+  },
+  {
+    // Al 2010 il 270-quinquies (base) c'era già, il 270-quinquies.1 no.
+    nome: "decimale: 270-quinquies.1 c.p. al 2010 non ancora in vigore",
+    tool: "dettaglio_atto",
+    args: { nome_codice: "c.p.", articolo: 270, estensione: "quinquies", decimale: 1, data_vigenza: "2010-01-01" },
+    attendi: (t) => AVVISO(t) || (t.includes("non era ancora in vigore") && t.includes("270-quinquies.1")),
   },
   {
     // /ricerca/aggiornati ignora la paginazione e restituisce l'intero periodo:

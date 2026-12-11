@@ -651,9 +651,10 @@ function extractArticolo(html: string, idArticolo?: number): { label: string; te
     return { label, testo: htmlToText(bodyHtml) };
   }
 
-  // Allegato / testo unico: il numero d'articolo è testo semplice.
+  // Allegato / testo unico: il numero d'articolo è testo semplice. Il ".N" in
+  // coda è il decimale (es. "Art. 270-quinquies.1"); "Art. 601. (Rubrica)" no.
   let testo = htmlToText(html);
-  const m = testo.match(/Art(?:icolo)?\.?\s*\d+[\-A-Za-z]*/);
+  const m = testo.match(/Art(?:icolo)?\.?\s*\d+[\-A-Za-z]*(?:\.\d+)?/);
   const label = m ? m[0].replace(/\s+/g, " ").trim() : (idArticolo != null ? `Art. ${idArticolo}` : "Allegato");
   // Rimuovi il numero d'articolo se è a inizio testo (evita il doppione con la label).
   testo = testo.replace(new RegExp("^" + label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\.?\\s*"), "").trim();
@@ -990,6 +991,28 @@ function normalizzaEstensione(e: string): string {
   return e.toLowerCase().trim().replace(/^-+/, "").replace(/\.+$/, "");
 }
 
+// ARTICOLI DECIMALI (es. 452-bis.1, 601.1, 25-octies.2 del D.Lgs. 231/2001).
+// L'API li individua col campo sottoArticolo1, non documentato, che il server
+// registra come idSottoArticolo1 (lo si vede nel messaggio del 404). La
+// numerazione è quella dei link "caricaArticolo" del sito: 10 = articolo base,
+// 20 = ".1", 30 = ".2", ...; 1 e 2 danno 404, 0 restituisce l'articolo base.
+// Un decimale senza estensione (601.1) va con sottoArticolo 1, l'articolo base.
+// Verificato sull'API l'8/11/2026 (452-bis.1, 601.1, 635-quater.1,
+// 270-quinquies.1/.2/.3 c.p., 25-octies.1/.2 D.Lgs. 231/2001) e l'11/12/2026
+// (270-quinquies.1 e 601.1 c.p., 25-octies.1 D.Lgs. 231/2001; un decimale
+// inesistente dà il 404 specifico, con idSottoArticolo1).
+const DECIMALE_MAX = 20;
+
+/** Valore di sottoArticolo1 per il decimale: 1 → 20, 2 → 30, ... */
+const sottoArticolo1Di = (decimale: number) => (decimale + 1) * 10;
+
+/** Separa il decimale in coda all'estensione: "bis.1" → { "bis", 1 }; ".1" → { "", 1 }. */
+function separaDecimale(e: string): { estensione: string; decimale?: number } {
+  const t = e.trim().replace(/\.+$/, "");
+  const m = /^(.*?)\.(\d+)$/.exec(t);
+  return m ? { estensione: m[1].trim(), decimale: Number(m[2]) } : { estensione: t };
+}
+
 // ============================================================================
 // VIGENZA: IL TESTO VIGENTE A UNA DATA
 // ============================================================================
@@ -1106,12 +1129,25 @@ function urnAtto(atto: any): string | null {
   return `urn:nir:stato:${tipo}:${a}-${String(m).padStart(2, "0")}-${String(g).padStart(2, "0")};${n}`;
 }
 
-/** URN dell'articolo, senza la data (si aggiunge "!vig=AAAA-MM-GG"). */
-function urnArticolo(atto: any, flag: number, idArticolo: number, sottoArticolo?: number): string | null {
+/**
+ * Un articolo dell'atto: numero, estensione (`sotto`, il sottoArticolo
+ * dell'API: 2 = bis, ...; 1 = nessuna) e decimale (452-bis.1 → 1).
+ */
+type RifArticolo = { n: number; sotto?: number; decimale?: number };
+
+/**
+ * URN dell'articolo, senza la data (si aggiunge "!vig=AAAA-MM-GG"). Il
+ * decimale va in coda: "~art270quinquies.1" e "~art25octies.1" danno la
+ * versione storica giusta (verificato l'11/12/2026: al 2010 il 270-quinquies.1
+ * c.p. «NON ANCORA ESISTENTE», al 2022 il 25-octies.1 D.Lgs. 231/2001 nella
+ * versione 2021-2023). Senza estensione no: con "~art601.1" Normattiva ignora
+ * il decimale e restituisce l'art. 601, che altroArticolo poi scarta.
+ */
+function urnArticolo(atto: any, flag: number, rif: RifArticolo): string | null {
   const base = urnAtto(atto);
-  const est = sottoArticolo != null ? ESTENSIONE_URN[sottoArticolo] : "";
+  const est = rif.sotto == null || rif.sotto === 1 ? "" : ESTENSIONE_URN[rif.sotto];
   if (!base || est == null) return null;
-  return `${base}${flag > 0 ? `:${flag}` : ""}~art${idArticolo}${est}`;
+  return `${base}${flag > 0 ? `:${flag}` : ""}~art${rif.n}${est}${rif.decimale != null ? `.${rif.decimale}` : ""}`;
 }
 
 const linkNormattiva = (urn: string) => `https://www.normattiva.it/uri-res/N2Ls?${urn}`;
@@ -1125,47 +1161,52 @@ type Storico =
   // `bloccato`: la protezione anti-bot ha respinto la richiesta (non insistere).
   | { kind: "non_disponibile"; motivo: string; transitorio?: boolean; bloccato?: boolean; urn?: string };
 
-/** Numero ed estensione dall'etichetta di un articolo ("Art. 163-bis" → 163, 2), o null. */
-function numeroEtichetta(label: string): { n: number; est: number | string | null } | null {
-  const m = /(\d+)(?:\s*[-‐–]?\s*([a-z]+))?/i.exec(label.replace(/^\s*art(?:icolo)?\.?/i, ""));
+/**
+ * Numero, estensione e decimale dall'etichetta di un articolo ("Art. 163-bis"
+ * → 163, 2, null; "Art. 270-quinquies.1" → 270, 5, 1), o null.
+ */
+function numeroEtichetta(label: string): { n: number; est: number | string | null; dec: number | null } | null {
+  const m = /(\d+)(?:\s*[-‐–]?\s*([a-z]+))?(?:\.(\d+))?/i.exec(label.replace(/^\s*art(?:icolo)?\.?/i, ""));
   if (!m) return null;
   const nome = m[2]?.toLowerCase();
-  return { n: Number(m[1]), est: nome ? (SOTTO_ARTICOLO[nome] ?? nome) : null };
+  return { n: Number(m[1]), est: nome ? (SOTTO_ARTICOLO[nome] ?? nome) : null, dec: m[3] != null ? Number(m[3]) : null };
 }
 
 /**
  * Il testo arrivato per URN è di un articolo diverso da quello chiesto? Il
- * numero si confronta con quello chiesto; l'estensione con l'etichetta di oggi
- * dello stesso articolo (stesso formato dell'HTML), o in mancanza con quella
- * chiesta. Un'etichetta senza numero non permette riscontri: si accetta.
+ * numero si confronta con quello chiesto; estensione e decimale con
+ * l'etichetta di oggi dello stesso articolo (stesso formato dell'HTML), o in
+ * mancanza con quelli chiesti. Un'etichetta senza numero non permette
+ * riscontri: si accetta. Il decimale deve sempre coincidere: la versione
+ * storica del 270-quinquies non vale per il 270-quinquies.1.
  */
-function altroArticolo(labelStorica: string, labelOggi: string | undefined, idArticolo: number, sottoArticolo?: number): boolean {
+function altroArticolo(labelStorica: string, labelOggi: string | undefined, rif: RifArticolo): boolean {
   const s = numeroEtichetta(labelStorica);
   if (!s) return false;
-  if (s.n !== idArticolo) return true;
+  if (s.n !== rif.n) return true;
   const o = labelOggi ? numeroEtichetta(labelOggi) : null;
-  if (o && o.n === idArticolo) return s.est !== o.est;
-  return s.est != null && s.est !== (sottoArticolo ?? null);
+  if (o && o.n === rif.n) return s.est !== o.est || s.dec !== o.dec;
+  const est = rif.sotto != null && rif.sotto > 1 ? rif.sotto : null;
+  return (s.est != null && s.est !== est) || s.dec !== (rif.decimale ?? null);
 }
 
 /** URN con la data (o undefined se non si può comporre), per il link di verifica. */
-function urnAllaData(atto: any, flag: number, idArticolo: number, sottoArticolo: number | undefined, data: string): string | undefined {
-  const u = urnArticolo(atto, flag, idArticolo, sottoArticolo);
+function urnAllaData(atto: any, flag: number, rif: RifArticolo, data: string): string | undefined {
+  const u = urnArticolo(atto, flag, rif);
   return u ? `${u}!vig=${data}` : undefined;
 }
 
 async function fetchArticoloAllaData(
   atto: any,
   flag: number,
-  idArticolo: number,
-  sottoArticolo: number | undefined,
+  rif: RifArticolo,
   data: string,
   dataGU: string,
   scadenza?: number,
   /** Etichetta del testo di oggi dello stesso articolo, per il riscontro. */
   labelOggi?: string,
 ): Promise<Storico> {
-  const urn = urnAllaData(atto, flag, idArticolo, sottoArticolo, data);
+  const urn = urnAllaData(atto, flag, rif, data);
   if (!urn) {
     const tipo = atto?.tipoProvvedimentoDescrizione ? `per un atto di tipo ${atto.tipoProvvedimentoDescrizione}` : "per questo atto";
     return { kind: "non_disponibile", motivo: `il testo per data si chiede a Normattiva con la URN dell'atto, che ${tipo} non si può comporre` };
@@ -1197,12 +1238,14 @@ async function fetchArticoloAllaData(
   const versione = versioneDi(scelto);
   const html = String(scelto.articoloHtml ?? "");
   if (NON_ANCORA_VIGENTE.test(html)) return { kind: "non_vigente", versione, urn };
-  const ex = extractArticolo(html, idArticolo);
+  const ex = extractArticolo(html, rif.n);
   if (!ex) return { kind: "non_disponibile", motivo: "Normattiva ha risposto senza il testo dell'articolo", transitorio: true, urn };
   // Mai un altro articolo spacciato per la versione storica di quello chiesto
-  // (es. l'art. 163 al posto del 163-bis, se la URN perdesse l'estensione).
-  if (altroArticolo(ex.label, labelOggi, idArticolo, sottoArticolo)) {
-    return { kind: "non_disponibile", motivo: `per URN Normattiva ha restituito un altro articolo («${ex.label}»)`, urn };
+  // (es. l'art. 163 al posto del 163-bis, se la URN perdesse l'estensione, o il
+  // 601 al posto del 601.1). Il link della URN porterebbe a quell'articolo:
+  // non si dà.
+  if (altroArticolo(ex.label, labelOggi, rif)) {
+    return { kind: "non_disponibile", motivo: `per URN Normattiva ha restituito un altro articolo («${ex.label}»)` };
   }
   if (copre(versione, data) === false) {
     return { kind: "non_disponibile", motivo: `anche per URN Normattiva ha restituito una versione ${descriviVersione(versione)}, che non comprende la data`, urn };
@@ -1274,8 +1317,7 @@ async function allaData(
   art: { n?: number; label: string; testo: string; versione: Versione },
   atto: any,
   flag: number,
-  idArticolo: number,
-  sottoArticolo: number | undefined,
+  rif: RifArticolo,
   data: string | undefined,
   dataGU: string,
   scadenza?: number,
@@ -1285,8 +1327,8 @@ async function allaData(
   const c = copre(art.versione, data);
   if (c === true) return { ...art, esito: "coperta", successivi: attiSuccessivi(art.testo, data) };
   const s: Storico = nonRichiedere
-    ? { kind: "non_disponibile", motivo: nonRichiedere, transitorio: true, bloccato: true, urn: urnAllaData(atto, flag, idArticolo, sottoArticolo, data) }
-    : await fetchArticoloAllaData(atto, flag, idArticolo, sottoArticolo, data, dataGU, scadenza, art.label);
+    ? { kind: "non_disponibile", motivo: nonRichiedere, transitorio: true, bloccato: true, urn: urnAllaData(atto, flag, rif, data) }
+    : await fetchArticoloAllaData(atto, flag, rif, data, dataGU, scadenza, art.label);
   if (s.kind === "storica") {
     return {
       n: art.n, label: s.label, testo: s.testo, versione: s.versione, esito: "storica",
@@ -1388,7 +1430,7 @@ async function scansioneAllaData(w: Scansione, flag: number, data: string | unde
   const out: ArticoloDatato[] = [];
   for (let i = 0; i < w.articoli.length; i += GRUPPO) {
     const gruppo = w.articoli.slice(i, i + GRUPPO);
-    const rs = await Promise.all(gruppo.map((a) => allaData(a, w.atto, flag, a.n, undefined, data, dataGU, scadenza, blocco)));
+    const rs = await Promise.all(gruppo.map((a) => allaData(a, w.atto, flag, { n: a.n }, data, dataGU, scadenza, blocco)));
     out.push(...rs);
     const b = blocco ? undefined : rs.find((r) => r.bloccato);
     if (b) blocco = fermo(b.motivo ?? "protezione anti-bot di Normattiva");
@@ -1722,7 +1764,7 @@ VIGENZA: ogni articolo restituito da dettaglio_atto ha una riga che dice quale v
 USO PROATTIVO: quando la risposta dipende dal contenuto esatto di norme italiane che sai identificare, recupera il testo con dettaglio_atto PRIMA di citarle, spiegarle o applicarle — anche se l'utente non chiede espressamente di "recuperare la norma". Non citare articoli a memoria (rischio di errori e abrogazioni non recepite); fondati sul testo restituito e indica la fonte.
 
 Come scegliere lo strumento:
-1. Articolo di un codice/testo unico noto (es. art. 2043 c.c., art. 575 c.p., art. 29 c.p.a., art. 36 TU pubblico impiego): dettaglio_atto con nome_codice (+articolo, eventualmente estensione='bis'/'ter'/...). L'elenco dei nomi supportati è nel tool corpi_normativi.
+1. Articolo di un codice/testo unico noto (es. art. 2043 c.c., art. 575 c.p., art. 29 c.p.a., art. 36 TU pubblico impiego): dettaglio_atto con nome_codice (+articolo, eventualmente estensione='bis'/'ter'/... e decimale per gli articoli come il 452-bis.1 c.p.). L'elenco dei nomi supportati è nel tool corpi_normativi.
 2. Atto identificato da una citazione (es. D.Lgs. 152/2006, L. 241/1990): dettaglio_atto con tipo_atto + numero + anno (+articolo). Nessuna ricerca preliminare necessaria.
 3. Ricerca tematica o atto non identificato: ricerca_semplice o ricerca_avanzata, poi dettaglio_atto con codice_redazionale + data_gu presi dai risultati.
 4. Novità e modifiche normative in un periodo: atti_aggiornati.
@@ -1903,7 +1945,7 @@ server.tool(
 // --------------------------------------------------------------------------
 server.tool(
   "dettaglio_atto",
-  `Recupera il testo di un atto normativo dalla banca dati Normattiva: la versione vigente oggi oppure, con data_vigenza, quella vigente a una data passata (multivigenza). Usalo PROATTIVAMENTE prima di citare, spiegare o applicare una norma: fonda la risposta sul testo vigente invece di citare a memoria. Identifica l'atto in uno di questi modi, in ordine di preferenza: (a) nome_codice per codici, testi unici e leggi fondamentali (es. nome_codice='codice civile' articolo=2043; nome_codice='c.p.' articolo=575): seleziona automaticamente l'atto e l'allegato giusti — elenco dei nomi nel tool corpi_normativi; (b) tipo_atto + numero + anno (es. 'DECRETO LEGISLATIVO' 152 2006), senza ricerca preliminare; (c) codice_redazionale + data_gu dai risultati di ricerca; (d) solo codice_redazionale (data GU risolta automaticamente). Per gli articoli con estensione usa 'estensione' (es. articolo=609, estensione='bis'). Senza 'articolo' restituisce l'intestazione e l'art. 1; 'testo_completo'=true recupera l'intero testo (max 40 articoli). I testi unici/codici approvati con decreto hanno gli articoli negli allegati: vengono cercati automaticamente anche lì. Limite noto: i sotto-articoli "decimali" (es. art. 114.1 TUB, art. 452-bis.1 c.p.) non sono indirizzabili tramite questa API — se non trovi un articolo di quel tipo, dillo all'utente invece di riprovare. Un errore "temporaneo" o una "risposta incompleta" di Normattiva NON indica che l'articolo non esista: riprova.`,
+  `Recupera il testo di un atto normativo dalla banca dati Normattiva: la versione vigente oggi oppure, con data_vigenza, quella vigente a una data passata (multivigenza). Usalo PROATTIVAMENTE prima di citare, spiegare o applicare una norma: fonda la risposta sul testo vigente invece di citare a memoria. Identifica l'atto in uno di questi modi, in ordine di preferenza: (a) nome_codice per codici, testi unici e leggi fondamentali (es. nome_codice='codice civile' articolo=2043; nome_codice='c.p.' articolo=575): seleziona automaticamente l'atto e l'allegato giusti — elenco dei nomi nel tool corpi_normativi; (b) tipo_atto + numero + anno (es. 'DECRETO LEGISLATIVO' 152 2006), senza ricerca preliminare; (c) codice_redazionale + data_gu dai risultati di ricerca; (d) solo codice_redazionale (data GU risolta automaticamente). Per gli articoli con estensione usa 'estensione' (es. articolo=609, estensione='bis'); per gli articoli decimali usa anche 'decimale' (art. 452-bis.1 c.p. → articolo=452, estensione='bis', decimale=1; art. 601.1 c.p. → articolo=601, decimale=1). Senza 'articolo' restituisce l'intestazione e l'art. 1; 'testo_completo'=true recupera l'intero testo (max 40 articoli). I testi unici/codici approvati con decreto hanno gli articoli negli allegati: vengono cercati automaticamente anche lì. Un errore "temporaneo" o una "risposta incompleta" di Normattiva NON indica che l'articolo non esista: riprova.`,
   {
     nome_codice: z.string().optional().describe("Nome comune di un codice/testo unico/legge fondamentale (es. 'codice civile', 'c.p.', 'c.p.a.', 'TU edilizia', 'TUB', 'legge 241'). Identifica direttamente l'atto e l'allegato corretti. Elenco completo nel tool corpi_normativi."),
     codice_redazionale: z.string().optional().describe("Codice redazionale dell'atto (es. '006G0171', '010U0639'), dai risultati di ricerca. In alternativa usa nome_codice oppure tipo_atto+numero+anno."),
@@ -1912,12 +1954,13 @@ server.tool(
     numero: z.number().int().min(1).optional().describe("Numero dell'atto (con tipo_atto e anno)."),
     anno: z.number().int().min(1800).optional().describe("Anno dell'atto (con tipo_atto e numero)."),
     articolo: z.number().int().min(1).optional().describe("Numero dell'articolo da recuperare (es. 192). Se omesso, restituisce l'intestazione e l'art. 1."),
-    estensione: z.string().optional().describe("Estensione dell'articolo: 'bis', 'ter', 'quater', ... fino a 'vicies' (es. articolo=609 + estensione='bis' per l'art. 609-bis). Richiede 'articolo'."),
+    estensione: z.string().optional().describe("Estensione dell'articolo: 'bis', 'ter', 'quater', ... fino a 'vicies' (es. articolo=609 + estensione='bis' per l'art. 609-bis). Accetta anche il decimale in coda (es. 'bis.1' per l'art. 452-bis.1). Richiede 'articolo'."),
+    decimale: z.number().int().min(1).max(DECIMALE_MAX).optional().describe("Numero dopo il punto negli articoli decimali: art. 452-bis.1 c.p. → articolo=452, estensione='bis', decimale=1; art. 601.1 c.p. → articolo=601, decimale=1; art. 25-octies.2 D.Lgs. 231/2001 → articolo=25, estensione='octies', decimale=2. Richiede 'articolo'."),
     allegato: z.number().int().min(0).optional().describe("Sezione dell'atto in cui cercare: 0 = corpo dell'atto, 1..N = allegato N-esimo. Normalmente NON serve: corpo e allegati vengono esplorati automaticamente (e nome_codice imposta già la sezione giusta)."),
     data_vigenza: dataApi("Data (YYYY-MM-DD) alla quale serve il testo: per fatti passati (es. successione aperta, contratto concluso o fatto commesso prima di una riforma). Il server confronta le date di vigenza dichiarate da Normattiva e, se il testo di oggi a quella data non era in vigore, recupera la versione storica. L'output dice sempre quale versione ha restituito (in vigore dal ... al ...) e avverte in modo esplicito se il testo storico non è disponibile. Se omessa: testo vigente oggi.").optional(),
     testo_completo: z.boolean().default(false).describe("Se true, recupera tutti gli articoli dell'atto (fino a un massimo di 40). Ignorato se è specificato 'articolo'."),
   },
-  async ({ nome_codice, codice_redazionale, data_gu, tipo_atto, numero, anno, articolo, estensione, allegato, data_vigenza, testo_completo }) => {
+  async ({ nome_codice, codice_redazionale, data_gu, tipo_atto, numero, anno, articolo, estensione: estensioneArg, decimale: decimaleArg, allegato, data_vigenza, testo_completo }) => {
     const scadenza = Date.now() + BUDGET_TOOL_MS;
     const out = (t: string) => ({
       content: [{
@@ -1961,14 +2004,31 @@ server.tool(
       const dove = corpoNome ? `in "${corpoNome}"` : `per l'atto ${cr} (dataGU ${dg})`;
       const diAtto = corpoNome ? `di "${corpoNome}"` : `dell'atto ${cr} (dataGU ${dg})`;
 
+      // Decimale (452-bis.1): dal parametro o in coda all'estensione ("bis.1").
+      const sep = estensioneArg ? separaDecimale(estensioneArg) : { estensione: "", decimale: undefined };
+      const estensione = sep.estensione || undefined;
+      if (decimaleArg != null && sep.decimale != null && decimaleArg !== sep.decimale) {
+        return bad(`'decimale'=${decimaleArg} contraddice l'estensione '${estensioneArg}': indica il decimale una volta sola.`);
+      }
+      const decimale = decimaleArg ?? sep.decimale;
+      if (decimale != null) {
+        if (articolo == null) return bad("'decimale' richiede anche 'articolo' (es. articolo=452, estensione='bis', decimale=1 per l'art. 452-bis.1).");
+        if (!Number.isInteger(decimale) || decimale < 1 || decimale > DECIMALE_MAX) return bad(`'decimale' deve essere un intero da 1 a ${DECIMALE_MAX}.`);
+      }
+
       // Estensione dell'articolo (-bis, -ter, ...) -> campo sottoArticolo dell'API.
       let sottoArt: number | undefined;
       if (estensione) {
         if (articolo == null) return bad("'estensione' richiede anche 'articolo' (es. articolo=609, estensione='bis').");
         const s = SOTTO_ARTICOLO[normalizzaEstensione(estensione)];
-        if (!s) return bad(`Estensione '${estensione}' non riconosciuta. Valori supportati: ${Object.keys(SOTTO_ARTICOLO).join(", ")}.`);
+        if (!s) {
+          const decimali = /^\d+$/.test(estensione.trim()) ? ` Per un articolo decimale (es. ${articolo}.${estensione.trim()}) usa decimale=${estensione.trim()}.` : "";
+          return bad(`Estensione '${estensione}' non riconosciuta. Valori supportati: ${Object.keys(SOTTO_ARTICOLO).join(", ")}.${decimali}`);
+        }
         sottoArt = s;
       }
+      // Un decimale senza estensione (601.1) va con l'articolo base: sottoArticolo 1.
+      if (decimale != null && sottoArt == null) sottoArt = 1;
 
       // dataVigenza NON si invia: dettaglio-atto la ignora e restituisce sempre il
       // testo di oggi. La data si applica dopo, articolo per articolo (allaData).
@@ -1977,7 +2037,11 @@ server.tool(
         codiceRedazionale: cr,
       };
       const CAP = 40;
-      const etichettaArt = articolo != null ? `${articolo}${estensione ? `-${normalizzaEstensione(estensione)}` : ""}` : "";
+      const etichettaArt = articolo != null
+        ? `${articolo}${estensione ? `-${normalizzaEstensione(estensione)}` : ""}${decimale != null ? `.${decimale}` : ""}`
+        : "";
+      // L'articolo chiesto, per la versione alla data (URN e riscontro dell'etichetta).
+      const rifArt: RifArticolo = { n: articolo ?? 1, sotto: sottoArt, decimale };
       const conCorpo = (intest: string) =>
         corpoNome ? `[${corpoNome}]${corpoNota ? `\n(Nota: ${corpoNota})` : ""}\n${intest}` : intest;
 
@@ -1995,15 +2059,15 @@ server.tool(
       // Articolo con il testo di oggi vuoto. Con una data si chiede comunque la
       // versione alla data, che può esserci; se non arriva, il messaggio di
       // sempre dice anche che la data non è stata applicata, e perché.
-      const vuoto = async (intest: string, atto: any, flag: number, idArt: number, sotto: number | undefined, nomeArt: string, messaggio: string, coda = "") => {
+      const vuoto = async (intest: string, atto: any, flag: number, rif: RifArticolo, nomeArt: string, messaggio: string, coda = "") => {
         if (!data_vigenza) return out(`${intest}\n\n${messaggio}${coda}`);
-        const s = await fetchArticoloAllaData(atto, flag, idArt, sotto, data_vigenza, dg, scadenza);
+        const s = await fetchArticoloAllaData(atto, flag, rif, data_vigenza, dg, scadenza);
         if (s.kind === "storica") {
-          const a: ArticoloDatato = { n: idArt, label: s.label, testo: s.testo, versione: s.versione, esito: "storica", urn: s.urn, successivi: attiSuccessivi(s.testo, data_vigenza) };
+          const a: ArticoloDatato = { n: rif.n, label: s.label, testo: s.testo, versione: s.versione, esito: "storica", urn: s.urn, successivi: attiSuccessivi(s.testo, data_vigenza) };
           return out(componiArticolo(intest, a, data_vigenza, nomeArt, "", coda));
         }
         if (s.kind === "non_vigente") {
-          return out(componiArticolo(intest, { n: idArt, label: "", testo: "", versione: s.versione, esito: "non_vigente", urn: s.urn }, data_vigenza, nomeArt, "", coda));
+          return out(componiArticolo(intest, { n: rif.n, label: "", testo: "", versione: s.versione, esito: "non_vigente", urn: s.urn }, data_vigenza, nomeArt, "", coda));
         }
         const verifica = comeVerificare({ label: "", testo: "", versione: {}, esito: "incerta", transitorio: s.transitorio, bloccato: s.bloccato, urn: s.urn });
         return out(`${intest}\n\n${messaggio}\n\nNemmeno la versione vigente al ${dataIt(data_vigenza)} è stata recuperata (${s.motivo}). ${verifica}${coda}`);
@@ -2012,7 +2076,8 @@ server.tool(
       // === Caso 1: articolo specifico (ricerca automatica in corpo e allegati) ===
       if (articolo != null) {
         const ultimo = sottoArt == null ? corpoSezione?.ultimoArticolo : undefined;
-        const r = await fetchArticoloAuto(baseBody, articolo, sottoArt, flagFisso, {
+        const bodyArt = decimale != null ? { ...baseBody, sottoArticolo1: sottoArticolo1Di(decimale) } : baseBody;
+        const r = await fetchArticoloAuto(bodyArt, articolo, sottoArt, flagFisso, {
           // Oltre l'ultimo articolo noto bastano 2 richieste: servono solo a non
           // fidarsi alla cieca della tabella.
           tentativi: ultimo != null && articolo > ultimo ? 2 : TENTATIVI_ARTICOLO,
@@ -2028,7 +2093,9 @@ server.tool(
           const storico = data_vigenza
             ? ` La ricerca avviene sul testo di oggi: se l'articolo esisteva al ${dataIt(data_vigenza)} ed è stato poi soppresso, verifica la versione storica su normattiva.it (testo multivigente).`
             : "";
-          return bad(`Articolo ${etichettaArt} non trovato ${dove}${sezioni}: Normattiva risponde che non esiste.${oltreNumerazione} Verifica il numero${sottoArt != null ? " e l'estensione" : ""}.${storico}`);
+          const daVerificare = ["il numero", ...(estensione ? ["l'estensione"] : []), ...(decimale != null ? ["il decimale"] : [])];
+          const verifica = daVerificare.length > 1 ? `${daVerificare.slice(0, -1).join(", ")} e ${daVerificare[daVerificare.length - 1]}` : daVerificare[0];
+          return bad(`Articolo ${etichettaArt} non trovato ${dove}${sezioni}: Normattiva risponde che non esiste.${oltreNumerazione} Verifica ${verifica}.${storico}`);
         }
         if (r.res.kind === "error") {
           const fallito = `l'articolo ${etichettaArt} ${dove} non è stato recuperato`;
@@ -2041,11 +2108,11 @@ server.tool(
         }
         const intest = conCorpo(formatIntestazioneAtto(r.atto, cr, dg));
         if (r.res.kind === "empty") {
-          return vuoto(intest, r.atto, r.flagUsato, articolo, sottoArt, etichettaArt,
+          return vuoto(intest, r.atto, r.flagUsato, rifArt, etichettaArt,
             `Il testo dell'articolo ${etichettaArt} non è disponibile (atto molto recente o articolo privo di testo consolidato).`);
         }
         const nota = flagFisso == null && r.flagUsato > 0 ? ` *(dall'allegato ${r.flagUsato})*` : "";
-        const a = await allaData(r.res, r.atto, r.flagUsato, articolo, sottoArt, data_vigenza, dg, scadenza);
+        const a = await allaData(r.res, r.atto, r.flagUsato, rifArt, data_vigenza, dg, scadenza);
         return out(componiArticolo(intest, a, data_vigenza, etichettaArt, nota));
       }
 
@@ -2088,7 +2155,7 @@ server.tool(
           const t = await testoDi(w, flagFisso);
           let o = `${intest}${t.testa}\n\n${t.corpo}`;
           o += notaFineScansione(w, CAP);
-          o += `\n*Gli articoli con estensione (-bis, -ter, ...) non compaiono nello scorrimento: recuperali con articolo=N + estensione.*`;
+          o += `\n*Gli articoli con estensione (-bis, -ter, ...) o decimali (es. 452-bis.1) non compaiono nello scorrimento: recuperali con articolo=N + estensione (e decimale).*`;
           return out(o);
         }
         const main = await walkArticoli(baseBody, 0, CAP, scadenza);
@@ -2137,11 +2204,11 @@ server.tool(
         const a1f = await fetchDettaglioArticolo(baseBody, 1, flagFisso, undefined, tentativiArt1);
         if (a1f.res.kind === "article") {
           const intest = conCorpo(formatIntestazioneAtto(a1f.atto, cr, dg));
-          const a = await allaData(a1f.res, a1f.atto, flagFisso, 1, undefined, data_vigenza, dg, scadenza);
+          const a = await allaData(a1f.res, a1f.atto, flagFisso, { n: 1 }, data_vigenza, dg, scadenza);
           return out(componiArticolo(intest, a, data_vigenza, "1", "", `\n\n---\n*Usa \`articolo=N\` (con eventuale \`estensione\`) per un articolo specifico, oppure \`testo_completo=true\` per l'intero testo.*`));
         }
         if (a1f.res.kind === "empty") {
-          return vuoto(conCorpo(formatIntestazioneAtto(a1f.atto, cr, dg)), a1f.atto, flagFisso, 1, undefined, "1",
+          return vuoto(conCorpo(formatIntestazioneAtto(a1f.atto, cr, dg)), a1f.atto, flagFisso, { n: 1 }, "1",
             "Il testo consolidato non è disponibile per questa sezione.");
         }
         if (a1f.res.kind === "atto") return attoNonTrovato();
@@ -2155,7 +2222,7 @@ server.tool(
         return bad(spiegaErrore(a1.res, `l'atto ${cr} (dataGU ${dg}) non è stato recuperato`, "NON indica che l'atto non esista."));
       }
       if (a1.res.kind === "empty") {
-        return vuoto(formatIntestazioneAtto(a1.atto, cr, dg), a1.atto, 0, 1, undefined, "1",
+        return vuoto(formatIntestazioneAtto(a1.atto, cr, dg), a1.atto, 0, { n: 1 }, "1",
           "Il testo consolidato degli articoli non è ancora disponibile per questo atto (probabilmente molto recente). È consultabile nella Gazzetta Ufficiale indicata.");
       }
 
@@ -2171,7 +2238,7 @@ server.tool(
         const alleg1 = await fetchDettaglioArticolo(baseBody, 1, 1, undefined, { tentativi: 3, scadenza });
         if (alleg1.res.kind === "article") {
           const intest = `${formatIntestazioneAtto(alleg1.atto || a1.atto, cr, dg)}\n*Atto che approva un testo unico: gli articoli sostanziali sono nell'allegato.*`;
-          const a = await allaData(alleg1.res, alleg1.atto || a1.atto, 1, 1, undefined, data_vigenza, dg, scadenza);
+          const a = await allaData(alleg1.res, alleg1.atto || a1.atto, 1, { n: 1 }, data_vigenza, dg, scadenza);
           return out(componiArticolo(intest, a, data_vigenza, "1", "", `\n\n---\n*Usa \`articolo=N\` per un articolo (es. \`articolo=3\`), oppure \`testo_completo=true\` per l'intero testo.*`));
         }
         if (a1.res.kind === "assente") {
@@ -2188,7 +2255,7 @@ server.tool(
       const a1art = a1.res.kind === "article" ? a1.res : null;
       if (!a1art) return bad("Errore nel recupero dell'atto.");
       const intest = formatIntestazioneAtto(a1.atto, cr, dg);
-      const a = await allaData(a1art, a1.atto, 0, 1, undefined, data_vigenza, dg, scadenza);
+      const a = await allaData(a1art, a1.atto, 0, { n: 1 }, data_vigenza, dg, scadenza);
       return out(componiArticolo(intest, a, data_vigenza, "1", "", `\n\n---\n*L'atto contiene più articoli. Usa \`articolo=N\` per un articolo specifico (es. \`articolo=2\`), oppure \`testo_completo=true\` per l'intero testo.*`));
     } catch (error) {
       return bad(`Errore nel recupero del dettaglio: ${error instanceof Error ? error.message : String(error)}`);
@@ -2219,7 +2286,7 @@ server.tool(
       const nota = c.nota ? ` — ⚠ ${c.nota}` : "";
       testo += `| ${c.nome} | ${c.riferimento}${nota} | ${c.chiavi.slice(0, 3).join(", ")} |\n`;
     }
-    testo += `\nEsempio: \`dettaglio_atto(nome_codice="codice civile", articolo=2043)\` — estensioni: \`articolo=609, estensione="bis"\`.`;
+    testo += `\nEsempio: \`dettaglio_atto(nome_codice="codice civile", articolo=2043)\` — estensioni: \`articolo=609, estensione="bis"\`; decimali: \`articolo=452, estensione="bis", decimale=1\`.`;
     return { content: [{ type: "text", text: testo }] };
   }
 );
