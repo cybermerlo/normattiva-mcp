@@ -33,6 +33,8 @@
  *  - testo_completo: niente testo troncato spacciato per completo;
  *  - articoli decimali (452-bis.1, 601.1): campo sottoArticolo1, etichette, URN
  *    della versione storica col decimale, mai la versione di un altro articolo;
+ *    per un decimale senza estensione (601.1) nessuna URN, che porterebbe
+ *    all'articolo base;
  *  - articolo oltre il tetto di dimensione: diviso in parti (taglio all'inizio
  *    delle «Note all'art.», poi a fine riga), riga di vigenza in ogni parte,
  *    nessuna riga persa o ripetuta; note=false esclude le note;
@@ -669,13 +671,26 @@ async function main() {
     !r.errore && r.testo.includes("testo del 2022") && !r.testo.includes("trasferimento fraudolento") && !r.testo.includes(AVVISO) &&
       r.testo.includes("Testo vigente al 01/06/2022: versione in vigore dal 14/12/2021 al 09/10/2023") && r.testo.includes(urn25), corto(r));
 
-  // Decimale senza estensione: per URN Normattiva dà l'articolo base (601 per il 601.1).
+  // Decimale senza estensione: per URN Normattiva dà sempre l'articolo base (il 601
+  // per il 601.1, anche a una data in cui il 601.1 era in vigore). La richiesta non
+  // si fa e il link non si propone: porterebbe all'art. 601. Il copione è il caso
+  // della revisione: con un errore temporaneo sulla URN il server faceva 3
+  // richieste inutili, proponeva il link all'art. 601 e invitava a riprovare.
   // Il testo di oggi del 601.1 (in vigore dal 16/07/2026) è quello impostato sopra.
-  const urn601 = "urn:nir:stato:regio.decreto:1930-10-19;1398:1~art601.1!vig=2020-01-01";
-  impostaUrn(urn601, artAllegato(601, "(Tratta di persone). testo dell'art. 601", { ...META_CP, ...vig("20160315", "20260715") }));
+  impostaUrn("urn:nir:stato:regio.decreto:1930-10-19;1398:1~art601.1!vig=2020-01-01", R500);
+  const urnPrima601 = urnRichieste.length;
   r = await chiama({ nome_codice: "c.p.", articolo: 601, decimale: 1, data_vigenza: "2020-01-01" });
-  verifica("601.1 alla data: la versione storica del 601 NON passa per quella del 601.1",
-    contaUrn(urn601) === 1 && !r.errore && r.testo.includes(AVVISO) && r.testo.includes("un altro articolo") && !r.testo.includes("testo dell'art. 601"), corto(r));
+  verifica("601.1 alla data: nessuna richiesta per URN, avviso col motivo, testo di oggi",
+    urnRichieste.length === urnPrima601 && !r.errore && r.testo.includes(AVVISO) && r.testo.includes("decimali senza estensione") &&
+      r.testo.includes("(Approfittamento della vittima"), `${urnRichieste.length - urnPrima601} URN: ${corto(r)}`);
+  verifica("601.1 alla data: nessun link alla URN (porterebbe all'art. 601), nessun invito a riprovare",
+    !r.testo.includes("uri-res") && r.testo.includes("normattiva.it (testo multivigente)") && !/riprova/i.test(r.testo), r.testo.slice(0, 900));
+  // Testo di oggi vuoto: stesso motivo, sempre senza richieste per URN.
+  imposta(k("TEST0039", 4, 0, 1, 20), { status: 200, body: { code: null, message: null, success: true, data: { atto: { titolo: "ATTO DI PROVA", articoloHtml: "<div></div>", ...meta(39) } } } });
+  r = await chiama({ codice_redazionale: "TEST0039", data_gu: guDi(39), articolo: 4, decimale: 1, data_vigenza: "2015-01-01" });
+  verifica("decimale senza estensione, testo di oggi vuoto, alla data → detto, senza URN né link",
+    urnRichieste.length === urnPrima601 && !r.errore && r.testo.includes("Nemmeno la versione vigente al 01/01/2015") && r.testo.includes("decimali senza estensione") && !r.testo.includes("uri-res"),
+    `${urnRichieste.length - urnPrima601} URN: ${corto(r)}`);
 
   // Testo di oggi vuoto: il riscontro si fa sul decimale chiesto (non c'è l'etichetta di oggi).
   imposta(k("TEST0038", 3, 0, 2, 20), { status: 200, body: { code: null, message: null, success: true, data: { atto: { titolo: "ATTO DI PROVA", articoloHtml: "<div></div>", ...meta(38) } } } });

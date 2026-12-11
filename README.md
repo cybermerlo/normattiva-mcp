@@ -186,9 +186,11 @@ quello vigente oggi. Verificato sull'API il 16/11/2026:
   numero (`~art163bis`), decimale in coda (`~art270quinquies.1`, verificato
   l'11/12/2026), Costituzione `urn:nir:stato:costituzione:1947-12-27` senza
   numero. I regi decreti-legge danno «atto non trovato» in tutte le forme
-  provate: per loro c'è solo l'avviso. Un decimale senza estensione
-  (`~art601.1`) Normattiva lo ignora e restituisce l'art. 601: il controllo
-  sull'articolo restituito (sotto) lo scarta.
+  provate: per loro c'è solo l'avviso. Un decimale senza estensione no: con
+  `~art601.1` Normattiva restituisce sempre l'art. 601, anche alle date in cui
+  il 601.1 è in vigore (verificato al 01/08/2026; il 601.1 c'è dal 16/07/2026).
+  Per questi articoli il server non chiede la versione storica: il testo di oggi
+  esce con l'avviso e il motivo, senza link.
 
 Come si comporta `dettaglio_atto` con `data_vigenza`:
 

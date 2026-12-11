@@ -1206,14 +1206,25 @@ function urnAtto(atto: any): string | null {
 type RifArticolo = { n: number; sotto?: number; decimale?: number };
 
 /**
- * URN dell'articolo, senza la data (si aggiunge "!vig=AAAA-MM-GG"). Il
- * decimale va in coda: "~art270quinquies.1" e "~art25octies.1" danno la
- * versione storica giusta (verificato l'11/12/2026: al 2010 il 270-quinquies.1
- * c.p. «NON ANCORA ESISTENTE», al 2022 il 25-octies.1 D.Lgs. 231/2001 nella
- * versione 2021-2023). Senza estensione no: con "~art601.1" Normattiva ignora
- * il decimale e restituisce l'art. 601, che altroArticolo poi scarta.
+ * Articolo decimale senza estensione (601.1 c.p.): per URN Normattiva non lo
+ * dà. Con "~art601.1" ignora il decimale e restituisce l'art. 601 anche alle
+ * date in cui il 601.1 è in vigore (verificato l'11 e il 12/12/2026: con
+ * !vig=2026-08-01 arriva l'art. 601, mentre il 601.1 c'è dal 16/07/2026).
+ * Una richiesta servirebbe solo a ricevere l'altro articolo, e il link
+ * porterebbe lì.
+ */
+const decimaleSenzaEstensione = (rif: RifArticolo) => rif.decimale != null && (rif.sotto == null || rif.sotto === 1);
+
+/**
+ * URN dell'articolo, senza la data (si aggiunge "!vig=AAAA-MM-GG"), o null se
+ * non si può comporre. Il decimale va in coda all'estensione:
+ * "~art270quinquies.1" e "~art25octies.1" danno la versione storica giusta
+ * (verificato l'11/12/2026: al 2010 il 270-quinquies.1 c.p. «NON ANCORA
+ * ESISTENTE», al 2022 il 25-octies.1 D.Lgs. 231/2001 nella versione
+ * 2021-2023). Senza estensione no: vedi decimaleSenzaEstensione.
  */
 function urnArticolo(atto: any, flag: number, rif: RifArticolo): string | null {
+  if (decimaleSenzaEstensione(rif)) return null;
   const base = urnAtto(atto);
   const est = rif.sotto == null || rif.sotto === 1 ? "" : ESTENSIONE_URN[rif.sotto];
   if (!base || est == null) return null;
@@ -1278,6 +1289,10 @@ async function fetchArticoloAllaData(
 ): Promise<Storico> {
   const urn = urnAllaData(atto, flag, rif, data);
   if (!urn) {
+    // Nessuna richiesta, e nessun link: non c'è un'altra strada per avere quel testo.
+    if (decimaleSenzaEstensione(rif)) {
+      return { kind: "non_disponibile", motivo: `per gli articoli decimali senza estensione, come il ${rif.n}.${rif.decimale}, la versione a una data non si può chiedere a Normattiva: per URN restituisce l'art. ${rif.n}` };
+    }
     const tipo = atto?.tipoProvvedimentoDescrizione ? `per un atto di tipo ${atto.tipoProvvedimentoDescrizione}` : "per questo atto";
     return { kind: "non_disponibile", motivo: `il testo per data si chiede a Normattiva con la URN dell'atto, che ${tipo} non si può comporre` };
   }
@@ -1312,8 +1327,8 @@ async function fetchArticoloAllaData(
   if (!ex) return { kind: "non_disponibile", motivo: "Normattiva ha risposto senza il testo dell'articolo", transitorio: true, urn };
   // Mai un altro articolo spacciato per la versione storica di quello chiesto
   // (es. l'art. 163 al posto del 163-bis, se la URN perdesse l'estensione, o il
-  // 601 al posto del 601.1). Il link della URN porterebbe a quell'articolo:
-  // non si dà.
+  // 270-quinquies al posto del 270-quinquies.1, se perdesse il decimale). Il
+  // link della URN porterebbe a quell'articolo: non si dà.
   if (altroArticolo(ex.label, labelOggi, rif)) {
     return { kind: "non_disponibile", motivo: `per URN Normattiva ha restituito un altro articolo («${ex.label}»)` };
   }
