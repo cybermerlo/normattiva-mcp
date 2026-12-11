@@ -515,6 +515,19 @@ async function postUnaVolta(endpoint: string, body: unknown, timeoutMs: number):
   }
 }
 
+// Campi con le parole cercate dall'utente: nei log non vanno, perché possono
+// contenere nomi o fatti di una pratica. Il resto della richiesta (endpoint,
+// estremi dell'atto, articolo, date) resta: serve a capire i guasti.
+const CAMPI_RISERVATI = ["testoRicerca", "titoloRicerca"];
+
+/** Corpo di una richiesta da scrivere nei log, senza le parole cercate. */
+function corpoPerLog(body: unknown): string {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return JSON.stringify(body);
+  const copia: Record<string, unknown> = { ...(body as Record<string, unknown>) };
+  for (const c of CAMPI_RISERVATI) if (c in copia) copia[c] = "[omesso]";
+  return JSON.stringify(copia);
+}
+
 /** Descrizione breve di un esito d'errore, per log e messaggi. */
 function descriviEsito(e: { status: number; data: any }): string {
   if (e.status === 0) return String(e.data);
@@ -542,7 +555,7 @@ async function apiPostStatus(endpoint: string, body: unknown, opz: OpzioniRetry 
 
   const max = Math.max(1, opz.tentativi ?? 3);
   const log = (e: EsitoApi, coda: string) =>
-    console.error(`[Normattiva MCP] ${endpoint} ${JSON.stringify(body)}: ${descriviEsito(e)} — ${coda}`);
+    console.error(`[Normattiva MCP] ${endpoint} ${corpoPerLog(body)}: ${descriviEsito(e)} — ${coda}`);
   // Esito se il budget è finito prima ancora di cominciare.
   let esito: EsitoApi = { status: 0, data: "tempo a disposizione esaurito", classe: "transitorio", tentativi: 0, scaduto: true };
   for (let n = 1; n <= max; n++) {

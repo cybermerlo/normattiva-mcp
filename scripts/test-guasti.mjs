@@ -159,7 +159,7 @@ const server = http.createServer((req, res) => {
       ricercheSemplici.push(body.testoRicerca);
       const volte = ricercheSemplici.filter((t) => t === body.testoRicerca).length;
       if (body.testoRicerca === "normattiva sospesa") r = SOSPESA;
-      else if (body.testoRicerca === "normattiva in errore") r = R500;
+      else if (String(body.testoRicerca).includes("in errore")) r = R500;
       else if (body.testoRicerca === "errore alla prima") r = volte === 1 ? R500 : lista([ATTO_TROVATO]);
       else r = lista([ATTO_TROVATO]);
     } else if (req.url.endsWith("/ricerca/aggiornati")) {
@@ -189,13 +189,16 @@ function verifica(nome, cond, dettaglio = "") {
   if (!cond) falliti++;
 }
 
-async function avvia(porta, envExtra = {}) {
+async function avvia(porta, envExtra = {}, conLog = false) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["build/index.js"],
-    stderr: "ignore",
+    stderr: conLog ? "pipe" : "ignore",
     env: { ...process.env, NORMATTIVA_API_BASE: `http://127.0.0.1:${porta}`, NORMATTIVA_BACKOFF_MS: "5", ...envExtra },
   });
+  // Con conLog il test legge i log del server (stderr).
+  let log = "";
+  transport.stderr?.on("data", (d) => { log += d; });
   const client = new Client({ name: "test-guasti", version: "1.0.0" });
   await client.connect(transport);
   const chiama = async (args, tool = "dettaglio_atto") => {
@@ -203,7 +206,7 @@ async function avvia(porta, envExtra = {}) {
     const r = await client.callTool({ name: tool, arguments: args });
     return { testo: (r.content ?? []).map((c) => c.text ?? "").join("\n"), errore: r.isError === true, ms: Date.now() - t0 };
   };
-  return { client, chiama };
+  return { client, chiama, log: () => log };
 }
 
 async function main() {
@@ -662,6 +665,16 @@ async function main() {
   // dettaglio-atto ignora dataVigenza: inviarla faceva solo credere che la usasse.
   const conData = richieste.filter((b) => "dataVigenza" in b).length;
   verifica("dettaglio-atto non riceve più dataVigenza", conData === 0, `${conData} richieste con dataVigenza`);
+
+  // --- Log: niente parole cercate dall'utente -------------------------------------
+  const conLog = await avvia(porta, {}, true);
+  await conLog.chiama({ testo: "pratica Rossiniani in errore" }, "ricerca_semplice");
+  await conLog.chiama({ testo_titolo: "eredità Verdelli", testo_ricerca: "Verdelli in errore", tipo_atto: "LEGGE", numero_provvedimento: 999, anno_provvedimento: 2020 }, "ricerca_avanzata");
+  const righe = conLog.log();
+  verifica("log: i guasti delle ricerche sono registrati, senza le parole cercate",
+    righe.includes("/ricerca/semplice") && righe.includes("/ricerca/avanzata") && righe.includes("[omesso]") &&
+      !/Rossiniani|Verdelli|eredit/.test(righe), righe.slice(0, 600));
+  await conLog.client.close();
 
   // --- Budget di tempo, con un server dal budget corto (2 s) ---------------------
   const breve = await avvia(porta, { NORMATTIVA_BUDGET_MS: "2000" });
