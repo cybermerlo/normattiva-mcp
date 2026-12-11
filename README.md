@@ -6,7 +6,7 @@ Questo server permette a **Claude** (via Claude Desktop, Cowork, o Claude Code) 
 
 ## Cosa può fare
 
-- **Dettaglio atto**: recupera il testo di un atto (un singolo articolo, anche `-bis`/`-ter`/… e decimale come il 452-bis.1, o l'intero testo), identificandolo per **nome comune** (es. `nome_codice="codice civile"`), per tipo+numero+anno (es. "R.D. 639/1910") oppure per codice redazionale. Un articolo più lungo del tetto di dimensione arriva **diviso in parti**, senza perdere nulla
+- **Dettaglio atto**: recupera il testo di un atto (un singolo articolo, anche `-bis`/`-ter`/… e decimale come il 452-bis.1, o l'intero testo), identificandolo per **nome comune** (es. `nome_codice="codice civile"`), per tipo+numero+anno (es. "R.D. 639/1910") oppure per codice redazionale. Un articolo più lungo del tetto di dimensione arriva **diviso in parti**, che lette di seguito come dice la risposta danno tutto il testo, senza perdere né ripetere nulla
 - **Testo vigente a una data** (`data_vigenza`): la versione storica di un articolo dalla multivigenza di Normattiva, con le date della versione restituita e un avviso esplicito quando il testo storico non è disponibile
 - **Corpi normativi**: elenco cablato e verificato di **~55 codici, testi unici e leggi fondamentali** (Costituzione, c.c., c.p., c.p.c., c.p.p., c.p.a., TUB, TUF, TUIR, TUEL, TU edilizia, ecc.) richiamabili per nome, con l'allegato giusto già selezionato
 - **Ricerca semplice**: cerca atti normativi per parole chiave
@@ -156,7 +156,7 @@ dettaglio_atto(nome_codice="testo unico successioni", articolo=48, data_vigenza=
 - `dettaglio_atto` gestisce anche i **testi unici e i codici approvati con decreto** (codice civile, penale, procedura civile/penale, c.p.a., TULPS, legge fallimentare, ecc.): i loro articoli stanno negli **allegati** dell'atto (`flagTipoArticolo` dell'API: 0 = corpo, N = allegato N-esimo) e vengono cercati automaticamente in corpo e allegati 1–3. Il **codice civile** è l'allegato 2 del R.D. 262/1942 (l'allegato 1 sono le preleggi); il **c.p.a.** è l'allegato 2 del D.Lgs. 104/2010.
 - Gli articoli con estensione (`-bis`, `-ter`, … fino a `-vicies`) si recuperano con `articolo=N` + `estensione` (campo `sottoArticolo` dell'API: 2 = bis, 3 = ter, …).
 - Gli **articoli decimali** (270-quinquies.1, 452-bis.1, 601.1 c.p.; 25-octies.1 D.Lgs. 231/2001, …) si recuperano con `decimale=N`, oppure con il decimale in coda all'estensione (`estensione="quinquies.1"`). L'API li individua col campo `sottoArticolo1`, non documentato: 10 = articolo base, 20 = `.1`, 30 = `.2`, … (la numerazione dei link `caricaArticolo` del sito; i valori 1, 2, … danno 404); un decimale senza estensione va con `sottoArticolo` 1. Verificato sull'API l'8/11/2026 e l'11/12/2026.
-- Un **articolo più lungo del tetto di dimensione** (es. art. 9 D.Lgs. 47/2026: ~37.000 caratteri di testo e ~15.500 di «Note all'art.») arriva **diviso in parti**: la risposta dice «parte 1 di N» e come chiedere il seguito (`parte=2`, `3`, …). Il taglio cade preferibilmente all'inizio delle «Note all'art.» della Gazzetta, poi a fine riga (fine di un comma o di una lettera); ogni parte ripete intestazione, riga di vigenza e avvisi. `note=false` esclude quelle note (blocco `note-akn` dell'HTML), anche con `testo_completo`.
+- Un **articolo più lungo del tetto di dimensione** (es. art. 9 D.Lgs. 47/2026: ~37.000 caratteri di testo e ~15.500 di «Note all'art.») arriva **diviso in parti**: la risposta dice «parte 1 di N» e come chiedere il seguito (`parte=2`, `3`, …). Il taglio cade preferibilmente all'inizio delle «Note all'art.» della Gazzetta, poi a fine riga (fine di un comma o di una lettera); ogni parte ripete intestazione, riga di vigenza e avvisi. Le parti sono le stesse da qualunque via si chieda l'articolo: la vista di default dà la parte 1 dell'art. 1 e rimanda ad `articolo=1` (più `allegato=1` per un testo unico) per il seguito. Per questo il tetto delle parti conta solo l'intestazione dell'atto e la riga di vigenza; ciò che cambia con la via (corpo normativo, rinvii in coda, istruzioni per il seguito) o da una chiamata all'altra (il motivo di un avviso sulla vigenza) sta in riserve fisse. `note=false` esclude quelle note (blocco `note-akn` dell'HTML), anche con `testo_completo`.
 
 ### Vigenza: il testo a una data passata
 
@@ -233,7 +233,9 @@ rinvio a `dettaglio_atto` nei risultati porta con sé la data.
 
 Test: `npm run test-guasti` simula una risposta che ignora la data (avviso), la
 versione storica per URN, la data già compresa nella versione di oggi,
-l'articolo non ancora in vigore, la URN con due atti e `testo_completo`;
+l'articolo non ancora in vigore, la URN con due atti, `testo_completo`, i
+decimali (col decimale nella URN, senza URN per il 601.1) e gli articoli lunghi
+letti parte per parte seguendo le istruzioni della risposta;
 `npm run smoke` prova contro l'API reale TUS art. 48 e D.P.R. 131/1986 art. 48 al
 2024-01-02, c.p.c. art. 163-bis al 2022-01-01 e 183-bis al 2000-01-01, e per i
 decimali D.Lgs. 231/2001 art. 25-octies.1 al 2022-06-01 e c.p. art. 270-quinquies.1

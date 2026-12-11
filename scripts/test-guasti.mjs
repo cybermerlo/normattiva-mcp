@@ -37,7 +37,9 @@
  *    all'articolo base;
  *  - articolo oltre il tetto di dimensione: diviso in parti (taglio all'inizio
  *    delle «Note all'art.», poi a fine riga), riga di vigenza in ogni parte,
- *    nessuna riga persa o ripetuta; note=false esclude le note;
+ *    nessuna riga persa o ripetuta, anche seguendo le istruzioni dalla vista di
+ *    default (articolo=1, allegato=1) e con un avviso diverso a ogni chiamata;
+ *    note=false esclude le note;
  *  - vigenza: dettaglio-atto ignora la data e restituisce il testo di oggi
  *    (verificato il 16/11/2026); il testo storico arriva da dettaglio-atto-urn
  *    con !vig=, e se non arriva il testo di oggi esce con l'avviso, mai con la
@@ -356,12 +358,66 @@ async function main() {
     [d1, d2].every((x) => !x.errore && x.testo.includes(AVVISO_PARTI) && x.testo.trim().endsWith("non è stato verificato come vigente al 01/01/2026.*")) &&
       d1.testo.includes("parte 1 di 2") && d2.testo.includes("parte 2 di 2"), `${corto(d1)} … ${d2.testo.slice(-200)}`);
 
-  // Vista di default con l'art. 1 lungo: il seguito si chiede con articolo=1.
-  imposta(k("TESTL003", 1, 0), atto(akn(1, righeDi(450, "definizione"))));
+  // Vista di default con l'art. 1 lungo: la parte 1 arriva da lì, il seguito con
+  // articolo=1 (più allegato=1 per un testo unico), come dice la risposta. Le
+  // parti devono combaciare: la vista di default, che ha in più i rinvii in coda,
+  // tagliava prima, e chi seguiva le istruzioni non leggeva mai una riga (la 353
+  // di 900 nella prova della revisione). Righe corte e di lunghezza varia, perché
+  // anche pochi caratteri di differenza nel tetto spostino il taglio.
+  const righeVarie = (n, pref) => Array.from({ length: n }, (_, i) => `${pref} riga ${i + 1} ${"x".repeat(20 + ((i * 37) % 70))}`).join("<br>");
+  const att = (n, righe) => `<div class="bodyTesto"><span class="attachment-just-text"><div> Art. ${n}. <br> ${righe} <br></div></span></div>`;
+  // Legge un articolo come chi segue le istruzioni: la prima chiamata, poi «Per il
+  // seguito richiama dettaglio_atto con gli stessi parametri [più …] e parte=N».
+  const seguiParti = async (args) => {
+    const risposte = [];
+    let cur = args;
+    for (let i = 0; i < 10; i++) {
+      const x = await chiama(cur);
+      risposte.push(x);
+      const m = /Per il seguito richiama dettaglio_atto con gli stessi parametri(?: più (.+?))? e parte=(\d+)\./.exec(x.testo);
+      if (x.errore || !m) break;
+      const piu = Object.fromEntries((m[1] ?? "").split(", ").filter(Boolean).map((kv) => kv.split("=")).map(([c, v]) => [c, Number(v)]));
+      cur = { ...cur, ...piu, parte: Number(m[2]) };
+    }
+    return risposte;
+  };
+  // Righe lette zero volte o più di una, in tutte le risposte.
+  const fuoriPosto = (risposte, pref, n) => {
+    const volte = new Array(n + 1).fill(0);
+    for (const x of risposte) for (const m of x.testo.matchAll(new RegExp(`${pref} riga (\\d+) `, "g"))) volte[Number(m[1])]++;
+    return volte.slice(1).map((c, i) => (c === 1 ? null : `${i + 1}×${c}`)).filter(Boolean);
+  };
+  // Tutte le parti lette: «parte i di N» con N = quante sono, ciascuna entro il tetto.
+  const partiInOrdine = (ps) => ps.length >= 2 && ps.every((x, i) => !x.errore && x.testo.includes(`parte ${i + 1} di ${ps.length}`) && x.testo.length <= 40_000);
+  const sintesi = (ps, fuori) => `${ps.map((x) => `${x.testo.length}${x.errore ? " errore" : ""}`).join(" | ")}; righe perse o ripetute: ${fuori.slice(0, 10).join(", ") || "nessuna"}; ${corto(ps.at(-1))}`;
+
+  imposta(k("TESTL003", 1, 0), atto(akn(1, righeVarie(1500, "AN")), vig("20250101")));
   imposta(k("TESTL003", 2, 0), atto(akn(2, "secondo articolo")));
-  r = await chiama({ codice_redazionale: "TESTL003", data_gu: "2026-04-14" });
-  verifica("vista di default con l'art. 1 lungo → parte 1, seguito con articolo=1 e parte=2",
-    !r.errore && r.testo.includes("parte 1 di 2") && r.testo.includes("articolo=1 e parte=2"), corto(r));
+  let ps = await seguiParti({ codice_redazionale: "TESTL003", data_gu: "2026-04-14" });
+  let fuori = fuoriPosto(ps, "AN", 1500);
+  verifica("vista di default, atto normale: parte 1, poi articolo=1 e parte=2, 3: ogni riga una e una sola volta",
+    partiInOrdine(ps) && ps[0].testo.includes("L'atto contiene più articoli") && ps[0].testo.includes("articolo=1 e parte=2") && fuori.length === 0, sintesi(ps, fuori));
+
+  // Testo unico in allegato: il seguito vuole anche allegato=1.
+  imposta(k("TESTL005", 1, 0), atto(akn(1, "È approvato il testo unico allegato.")));
+  imposta(k("TESTL005", 1, 1), atto(att(1, righeVarie(1500, "TU")), vig("20250101")));
+  ps = await seguiParti({ codice_redazionale: "TESTL005", data_gu: "2026-04-14" });
+  fuori = fuoriPosto(ps, "TU", 1500);
+  verifica("vista di default, testo unico in allegato: seguito con articolo=1, allegato=1, ogni riga una e una sola volta",
+    partiInOrdine(ps) && ps[0].testo.includes("approva un testo unico") && ps[0].testo.includes("articolo=1, allegato=1 e parte=2") && fuori.length === 0, sintesi(ps, fuori));
+
+  // Con nome_codice (qui quello con la nota più lunga) e alla data, con la
+  // versione storica che non arriva per motivi diversi da una chiamata all'altra
+  // (errore temporaneo, poi blocco anti-bot): l'avviso cambia, le parti no.
+  const LF = "042U0267";
+  const META_LF = { tipoProvvedimentoDescrizione: "REGIO DECRETO", annoProvvedimento: 1942, meseProvvedimento: 3, giornoProvvedimento: 16, numeroProvvedimento: 267, annoGU: 1942, meseGU: 4, giornoGU: 6 };
+  imposta(k(LF, 1, 1), atto(att(1, righeVarie(1500, "LF")), { ...META_LF, ...vig("20220715") }));
+  impostaUrn("urn:nir:stato:regio.decreto:1942-03-16;267:1~art1!vig=2020-01-01", R500, R500, R500, R409);
+  ps = await seguiParti({ nome_codice: "legge fallimentare", data_vigenza: "2020-01-01" });
+  fuori = fuoriPosto(ps, "LF", 1500);
+  verifica("vista di default con nome_codice, alla data, avviso diverso fra le chiamate: ogni riga una e una sola volta",
+    partiInOrdine(ps) && ps.every((x) => x.testo.includes("Legge fallimentare") && x.testo.includes(AVVISO_PARTI)) &&
+      ps[0].testo.includes("errore temporaneo di Normattiva") && ps.at(-1).testo.includes("bloccate dalla protezione anti-bot") && fuori.length === 0, sintesi(ps, fuori));
 
   // testo_completo con note=false: le note di ogni articolo escluse.
   imposta(k("TESTL004", 1, 0), atto(akn(1, "primo articolo", "nota del primo")));
