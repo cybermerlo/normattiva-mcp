@@ -158,6 +158,20 @@ const CASI = [
     attendi: (t) => AVVISO(t) || (t.includes("non era ancora in vigore") && t.includes("270-quinquies.1")),
   },
   {
+    // Articolo oltre il tetto (~37.000 caratteri di testo e ~15.500 di note
+    // all'11/12/2026): diviso in parti, la 1 è l'articolo e la 2 le note GU.
+    nome: "parti: art. 9 D.Lgs. 47/2026, parte 2 (le note)",
+    tool: "dettaglio_atto",
+    args: { tipo_atto: "DECRETO LEGISLATIVO", numero: 47, anno: 2026, articolo: 9, parte: 2 },
+    attendi: (t) => /parte 2 di \d/.test(t) && t.includes("Note all'art. 9"),
+  },
+  {
+    nome: "parti: art. 9 D.Lgs. 47/2026 con note=false, intero in una parte",
+    tool: "dettaglio_atto",
+    args: { tipo_atto: "DECRETO LEGISLATIVO", numero: 47, anno: 2026, articolo: 9, note: false },
+    attendi: (t) => !/parte \d+ di \d+/.test(t) && t.includes("note=false") && t.includes("2396-novies") && !t.includes("Note all'art. 9"),
+  },
+  {
     // /ricerca/aggiornati ignora la paginazione e restituisce l'intero periodo:
     // se il taglio lato server sparisce, una finestra di mesi torna a produrre
     // centinaia di migliaia di caratteri e la chiamata fallisce per dimensione.

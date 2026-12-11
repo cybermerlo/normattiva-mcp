@@ -33,6 +33,9 @@
  *  - testo_completo: niente testo troncato spacciato per completo;
  *  - articoli decimali (452-bis.1, 601.1): campo sottoArticolo1, etichette, URN
  *    della versione storica col decimale, mai la versione di un altro articolo;
+ *  - articolo oltre il tetto di dimensione: diviso in parti (taglio all'inizio
+ *    delle «Note all'art.», poi a fine riga), riga di vigenza in ogni parte,
+ *    nessuna riga persa o ripetuta; note=false esclude le note;
  *  - vigenza: dettaglio-atto ignora la data e restituisce il testo di oggi
  *    (verificato il 16/11/2026); il testo storico arriva da dettaglio-atto-urn
  *    con !vig=, e se non arriva il testo di oggi esce con l'avviso, mai con la
@@ -45,6 +48,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const GEN = { message: "Errore generico della chiamata, riprovare più tardi", code: "1000" };
+const AVVISO_PARTI = "TESTO NON VIGENTE ALLA DATA RICHIESTA";
 const R404 = { status: 404, body: GEN };
 const R500 = { status: 500, body: GEN };
 const R409 = { status: 409, raw: "<html><body>La pagina richiesta e' stata bloccata dai sistemi di protezione</body></html>" };
@@ -291,6 +295,75 @@ async function main() {
   r = await chiama({ nome_codice: "TUB", articolo: 114, estensione: "1" });
   verifica("estensione '1' → non riconosciuta, con l'invito a usare decimale=1", r.errore && r.testo.includes("non riconosciuta") && r.testo.includes("decimale=1"), corto(r));
   verifica("errori di parametro sui decimali: nessuna richiesta a Normattiva", richieste.length === primaDec, `${richieste.length - primaDec} richieste`);
+
+  // --- Articolo oltre il tetto (40.000 caratteri): parti e note --------------------
+  //
+  // Come l'art. 9 D.Lgs. 47/2026 (~37.000 caratteri di testo e ~15.500 di note):
+  // prima veniva troncato e il resto non si leggeva.
+  const akn = (n, righe, note = "") => `<div class="bodyTesto"><h2 class="article-num-akn">Art. ${n}</h2><div class="art-comma-div-akn">${righe}</div>` +
+    `${note ? `<div class="note-akn"> Note all'art. ${n}: <br>${note}</div>` : ""}</div>`;
+  const atto = (html, extra = {}) => ({ status: 200, body: { code: null, message: null, success: true, data: { atto: { titolo: "DECRETO LEGISLATIVO DI PROVA", sottoTitolo: "(prova)", articoloHtml: html, ...extra } } } });
+  const righeDi = (n, testo) => Array.from({ length: n }, (_, i) => `${i + 1}) ${testo} numero ${i + 1} ${"x".repeat(90)}`).join("<br>");
+  const note200 = Array.from({ length: 200 }, (_, i) => `nota ${i + 1} ${"y".repeat(90)}`).join("<br>");
+  const LUNGO = "TESTL001";
+  imposta(k(LUNGO, 9, 0), atto(akn(9, righeDi(300, "disposizione"), note200), vig("20260429")));
+  const lungo = { codice_redazionale: LUNGO, data_gu: "2026-04-14", articolo: 9 };
+  const p1 = await chiama(lungo);
+  const p2 = await chiama({ ...lungo, parte: 2 });
+  verifica("articolo lungo → parte 1 di 2, entro il tetto, con l'invito a parte=2",
+    !p1.errore && p1.testo.includes("**Art. 9** — parte 1 di 2") && p1.testo.length <= 40_000 && p1.testo.includes("parte=2") && !p1.testo.includes("TRONCATA"),
+    `${p1.testo.length} car.: ${corto(p1)}`);
+  verifica("taglio all'inizio delle note: parte 1 = articolo intero, parte 2 = note",
+    p1.testo.includes("300) disposizione") && !p1.testo.includes("Note all'art. 9") && !p2.errore && p2.testo.includes("parte 2 di 2") &&
+      p2.testo.includes("Note all'art. 9") && p2.testo.includes("nota 200 ") && !p2.testo.includes("disposizione numero") && p2.testo.includes("È l'ultima"), corto(p2));
+  verifica("riga di vigenza e intestazione in ogni parte",
+    [p1, p2].every((x) => x.testo.includes("Testo vigente oggi: versione in vigore dal 29/04/2026") && x.testo.includes("DECRETO LEGISLATIVO DI PROVA")), corto(p2));
+  r = await chiama({ ...lungo, note: false });
+  verifica("note=false → una parte sola, note escluse e dichiarate",
+    !r.errore && !r.testo.includes("parte 1") && !r.testo.includes("nota 1 ") && r.testo.includes("300) disposizione") && r.testo.includes("note=false"), corto(r));
+  r = await chiama({ ...lungo, parte: 3 });
+  verifica("parte inesistente → errore chiaro", r.errore && r.testo.includes("è diviso in 2 parti") && r.testo.includes("parte=3 non esiste"), corto(r));
+  r = await chiama({ ...lungo, note: false, parte: 2 });
+  verifica("parte 2 senza note → l'articolo sta in una parte sola", r.errore && r.testo.includes("sta in una sola parte (senza le note)"), corto(r));
+  r = await chiama({ codice_redazionale: LUNGO, data_gu: "2026-04-14", parte: 2 });
+  verifica("parte senza articolo → errore di parametro", r.errore && r.testo.includes("'parte' richiede anche 'articolo'"), corto(r));
+
+  // Senza note e molto lungo: tre parti, a fine riga, che insieme danno tutto il testo.
+  imposta(k(LUNGO, 10, 0), atto(akn(10, righeDi(900, "comma")), vig("20260429")));
+  const tre = [];
+  for (const parte of [1, 2, 3, 4]) tre.push(await chiama({ ...lungo, articolo: 10, parte }));
+  const volte = Array.from({ length: 900 }, (_, i) => tre.slice(0, 3).filter((x) => x.testo.includes(`${i + 1}) comma numero ${i + 1} `)).length);
+  verifica("articolo di ~100.000 caratteri → 3 parti entro il tetto, ognuna riga per riga",
+    tre.slice(0, 3).every((x, i) => !x.errore && x.testo.includes(`parte ${i + 1} di 3`) && x.testo.length <= 40_000) && tre[3].errore,
+    tre.map((x) => `${x.testo.length}:${x.errore}`).join(" "));
+  verifica("le 3 parti insieme: ogni riga una e una sola volta", volte.every((c) => c === 1),
+    `righe mancanti o ripetute: ${volte.map((c, i) => (c === 1 ? null : `${i + 1}×${c}`)).filter(Boolean).slice(0, 10).join(", ")}`);
+
+  // Alla data, con l'avviso: avviso in testa e in fondo a OGNI parte.
+  const META_L = { tipoProvvedimentoDescrizione: "DECRETO LEGISLATIVO", annoProvvedimento: 2026, meseProvvedimento: 3, giornoProvvedimento: 27, numeroProvvedimento: 4747, annoGU: 2026, meseGU: 4, giornoGU: 14 };
+  imposta(k(LUNGO, 11, 0), atto(akn(11, righeDi(450, "lettera")), { ...META_L, ...vig("20260429") }));
+  impostaUrn("urn:nir:stato:decreto.legislativo:2026-03-27;4747~art11!vig=2026-01-01", R500);
+  const d1 = await chiama({ ...lungo, articolo: 11, data_vigenza: "2026-01-01" });
+  const d2 = await chiama({ ...lungo, articolo: 11, data_vigenza: "2026-01-01", parte: 2 });
+  verifica("articolo lungo alla data, versione storica non arrivata: avviso in testa e in fondo a ogni parte",
+    [d1, d2].every((x) => !x.errore && x.testo.includes(AVVISO_PARTI) && x.testo.trim().endsWith("non è stato verificato come vigente al 01/01/2026.*")) &&
+      d1.testo.includes("parte 1 di 2") && d2.testo.includes("parte 2 di 2"), `${corto(d1)} … ${d2.testo.slice(-200)}`);
+
+  // Vista di default con l'art. 1 lungo: il seguito si chiede con articolo=1.
+  imposta(k("TESTL003", 1, 0), atto(akn(1, righeDi(450, "definizione"))));
+  imposta(k("TESTL003", 2, 0), atto(akn(2, "secondo articolo")));
+  r = await chiama({ codice_redazionale: "TESTL003", data_gu: "2026-04-14" });
+  verifica("vista di default con l'art. 1 lungo → parte 1, seguito con articolo=1 e parte=2",
+    !r.errore && r.testo.includes("parte 1 di 2") && r.testo.includes("articolo=1 e parte=2"), corto(r));
+
+  // testo_completo con note=false: le note di ogni articolo escluse.
+  imposta(k("TESTL004", 1, 0), atto(akn(1, "primo articolo", "nota del primo")));
+  imposta(k("TESTL004", 2, 0), atto(akn(2, "secondo articolo", "nota del secondo")));
+  r = await chiama({ codice_redazionale: "TESTL004", data_gu: "2026-04-14", testo_completo: true });
+  const conNote = !r.errore && r.testo.includes("nota del primo") && r.testo.includes("nota del secondo");
+  r = await chiama({ codice_redazionale: "TESTL004", data_gu: "2026-04-14", testo_completo: true, note: false });
+  verifica("testo_completo: note in coda di default, escluse con note=false",
+    conNote && !r.errore && r.testo.includes("primo articolo") && r.testo.includes("secondo articolo") && !r.testo.includes("nota del") && r.testo.includes("note=false"), corto(r));
 
   // Atto senza numerazione nota, articolo sempre in errore → errore temporaneo. Anche
   // con l'art. 1 in cache (vista di default): il riscontro sull'art. 1 non c'è più.
