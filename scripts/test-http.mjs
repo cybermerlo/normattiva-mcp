@@ -12,6 +12,9 @@
  *  - con la chiave giusta: initialize, elenco dei tool e una chiamata vera;
  *  - l'header `MCP-Protocol-Version: 2026-07-28` accettato (riportato all'ultima
  *    versione supportata), come faceva la Transform Rule di Cloudflare;
+ *  - corpo oltre 256 KiB rifiutato con 413 e argomenti con più di 100 elementi
+ *    rifiutati senza eseguire il tool (avvisi GHSA-f897-62hf-6gxq e
+ *    GHSA-46jr-4wx8-v453 dell'SDK);
  *  - due client in parallelo senza interferenze;
  *  - una MCP_URL_TOKEN troppo corta: il server non parte.
  *
@@ -19,10 +22,13 @@
  */
 import http from "node:http";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const CHIAVE = "chiave-di-prova-per-il-test-http-0123456789";
+// La versione si scrive solo in package.json: il server la legge da lì.
+const VERSIONE = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 let ok = 0;
 let ko = 0;
 function verifica(nome, condizione, dettaglio = "") {
@@ -71,7 +77,7 @@ try {
   verifica("il server parte", await pronto(BASE), srv.log());
 
   const salute = await (await fetch(`${BASE}/healthz`)).json();
-  verifica("/healthz dichiara la chiave", salute.protezione === "chiave", JSON.stringify(salute));
+  verifica("/healthz dichiara la chiave e la versione di package.json", salute.protezione === "chiave" && salute.versione === VERSIONE, JSON.stringify(salute));
 
   const initBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
   const H = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
@@ -85,7 +91,7 @@ try {
   const url = new URL(`${BASE}/mcp/${CHIAVE}`);
   const client = new Client({ name: "test-http", version: "1.0.0" });
   await client.connect(new StreamableHTTPClientTransport(url));
-  verifica("initialize con la chiave", client.getServerVersion()?.version === "1.6.0", JSON.stringify(client.getServerVersion()));
+  verifica("initialize con la chiave, versione di package.json", client.getServerVersion()?.version === VERSIONE, JSON.stringify(client.getServerVersion()));
   const { tools } = await client.listTools();
   verifica("8 tool", tools.length === 8, `(${tools.length})`);
   const col = await client.callTool({ name: "collezioni_predefinite", arguments: {} });
@@ -99,6 +105,29 @@ try {
   });
   const j26 = r26.ok ? await r26.json() : null;
   verifica("header di protocollo 2026-07-28 accettato", r26.status === 200 && j26?.result?.tools?.length === 8, `(status ${r26.status})`);
+
+  // Avvisi GHSA-f897-62hf-6gxq e GHSA-46jr-4wx8-v453: tetto al corpo (letto dal
+  // server, quindi non coperto dall'SDK) e agli elementi degli argomenti.
+  const grande = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: { _meta: { x: "x".repeat(300 * 1024) } } });
+  const r413 = await fetch(`${BASE}/mcp/${CHIAVE}`, { method: "POST", headers: H, body: grande });
+  verifica("corpo oltre 256 KiB → 413", r413.status === 413, `(status ${r413.status})`);
+  // Senza Content-Length (chunked) il tetto scatta mentre si legge.
+  const aPezzi = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(grande)); c.close(); } });
+  const r413b = await fetch(`${BASE}/mcp/${CHIAVE}`, { method: "POST", headers: H, body: aPezzi, duplex: "half" });
+  verifica("corpo oltre 256 KiB senza Content-Length → 413", r413b.status === 413, `(status ${r413b.status})`);
+  // Una initialize grossa ma lecita (metadati del client) passa.
+  const initGrossa = JSON.stringify({ jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0", icons: [{ src: `data:image/png;base64,${"A".repeat(120 * 1024)}`, mimeType: "image/png" }] } } });
+  const rGrossa = await fetch(`${BASE}/mcp/${CHIAVE}`, { method: "POST", headers: H, body: initGrossa });
+  verifica("initialize da 120 KiB (icona nei metadati del client) → accettata", rGrossa.status === 200, `(status ${rGrossa.status})`);
+  const cElem = new Client({ name: "test-elementi", version: "1.0.0" });
+  await cElem.connect(new StreamableHTTPClientTransport(url));
+  const troppi = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`k${i}`, i]));
+  const rElem = await cElem.callTool({ name: "corpi_normativi", arguments: { filtro: "civile", ...troppi } });
+  verifica("argomenti con più di 100 elementi → errore, tool non eseguito",
+    rElem.isError === true && /maximum of 100 elements/.test(rElem.content?.[0]?.text ?? ""), JSON.stringify(rElem).slice(0, 200));
+  const rOk = await cElem.callTool({ name: "corpi_normativi", arguments: { filtro: "civile" } });
+  verifica("argomenti normali → tool eseguito", !rOk.isError && rOk.content?.[0]?.text?.includes("Codice civile"), JSON.stringify(rOk).slice(0, 200));
+  await cElem.close();
 
   const due = await Promise.all([1, 2].map(async (n) => {
     const c = new Client({ name: `parallelo-${n}`, version: "1.0.0" });

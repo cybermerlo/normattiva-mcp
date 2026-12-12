@@ -10,23 +10,41 @@
 #
 # Le fix agli header/endpoint delle API di Normattiva sono nel sorgente
 # (src/index.ts): NON serve alcuna patch in fase di build.
+#
+# Node 22 LTS: la 20 è fuori supporto dal 30/04/2026.
 
-FROM node:20-alpine
+# --- Build: dipendenze complete e compilazione TypeScript ---------------------
+FROM node:22-alpine AS build
 
 WORKDIR /app
 
-# Dipendenze del server MCP: `npm ci` installa ESATTAMENTE il package-lock
-# (build riproducibile), mentre `npm install` può risolvere versioni diverse.
+# `npm ci` installa ESATTAMENTE il package-lock (build riproducibile), mentre
+# `npm install` può risolvere versioni diverse.
 COPY package.json package-lock.json ./
 RUN npm ci
 
-# Sorgente + build TypeScript
 COPY tsconfig.json ./
 COPY src ./src
-RUN npm run build
+# Dopo la build restano solo le dipendenze di esercizio (via typescript & co.).
+RUN npm run build && npm prune --omit=dev
+
+# --- Immagine finale ------------------------------------------------------------
+FROM node:22-alpine
+
+WORKDIR /app
+
+# I file restano di root, in sola lettura per il server. package.json serve a
+# runtime: la versione dichiarata dal server si legge da lì.
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/build ./build
 
 ENV PORT=8000
 EXPOSE 8000
+
+# Utente `node` dell'immagine ufficiale, non root. Il server non scrive su
+# disco: la cache è in memoria e i log vanno su stderr.
+USER node
 
 # Endpoint MCP: http://<host>:8000/mcp/<MCP_URL_TOKEN>  —  salute: /healthz
 # MCP_URL_TOKEN (almeno 32 caratteri) arriva da Coolify, solo runtime: senza,

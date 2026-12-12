@@ -6,7 +6,7 @@ Questo server permette a **Claude** (via Claude Desktop, Cowork, o Claude Code) 
 
 ## Cosa può fare
 
-- **Dettaglio atto**: recupera il testo di un atto (un singolo articolo, anche `-bis`/`-ter`/…, o l'intero testo), identificandolo per **nome comune** (es. `nome_codice="codice civile"`), per tipo+numero+anno (es. "R.D. 639/1910") oppure per codice redazionale
+- **Dettaglio atto**: recupera il testo di un atto (un singolo articolo, anche `-bis`/`-ter`/… e decimale come il 452-bis.1, o l'intero testo), identificandolo per **nome comune** (es. `nome_codice="codice civile"`), per tipo+numero+anno (es. "R.D. 639/1910") oppure per codice redazionale. Un articolo più lungo del tetto di dimensione arriva **diviso in parti**, che lette di seguito come dice la risposta danno tutto il testo, senza perdere né ripetere nulla
 - **Testo vigente a una data** (`data_vigenza`): la versione storica di un articolo dalla multivigenza di Normattiva, con le date della versione restituita e un avviso esplicito quando il testo storico non è disponibile
 - **Corpi normativi**: elenco cablato e verificato di **~55 codici, testi unici e leggi fondamentali** (Costituzione, c.c., c.p., c.p.c., c.p.p., c.p.a., TUB, TUF, TUIR, TUEL, TU edilizia, ecc.) richiamabili per nome, con l'allegato giusto già selezionato
 - **Ricerca semplice**: cerca atti normativi per parole chiave
@@ -17,7 +17,7 @@ Questo server permette a **Claude** (via Claude Desktop, Cowork, o Claude Code) 
 
 ## Requisiti
 
-- **Node.js 18+** (consigliato 20+)
+- **Node.js 20+** (consigliato 22 LTS; l'immagine Docker usa la 22)
 - **npm** (incluso con Node.js)
 - **Claude Desktop** con supporto MCP (o Claude Code / Cowork)
 
@@ -90,7 +90,7 @@ Claude utilizzerà automaticamente gli strumenti del server MCP per interrogare 
 
 | Strumento | Descrizione |
 |-----------|-------------|
-| `dettaglio_atto` | Testo di un atto o di un articolo (anche `-bis`/`-ter`); identificabile per `nome_codice`, tipo+numero+anno o codice redazionale |
+| `dettaglio_atto` | Testo di un atto o di un articolo (anche `-bis`/`-ter` e decimali come il 452-bis.1; gli articoli lunghi in parti); identificabile per `nome_codice`, tipo+numero+anno o codice redazionale |
 | `corpi_normativi` | Elenco dei codici/testi unici/leggi fondamentali richiamabili con `nome_codice` |
 | `ricerca_semplice` | Ricerca per parole chiave nel titolo e testo |
 | `ricerca_avanzata` | Ricerca con filtri (tipo atto, date, vigenza, ecc.) |
@@ -105,6 +105,11 @@ Claude utilizzerà automaticamente gli strumenti del server MCP per interrogare 
 dettaglio_atto(nome_codice="codice civile", articolo=2043)      → art. 2043 c.c.
 dettaglio_atto(nome_codice="c.p.", articolo=609, estensione="bis") → art. 609-bis c.p.
 dettaglio_atto(nome_codice="cpa", articolo=29)                  → art. 29 c.p.a.
+dettaglio_atto(nome_codice="c.p.", articolo=270, estensione="quinquies", decimale=1) → art. 270-quinquies.1 c.p.
+dettaglio_atto(nome_codice="c.p.", articolo=601, decimale=1)    → art. 601.1 c.p.
+dettaglio_atto(nome_codice="231/2001", articolo=25, estensione="octies.1") → art. 25-octies.1 D.Lgs. 231/2001
+dettaglio_atto(tipo_atto="DECRETO LEGISLATIVO", numero=47, anno=2026, articolo=9, parte=2)
+                                                                 → seguito (le note) di un articolo lungo
 dettaglio_atto(tipo_atto="DECRETO LEGISLATIVO", numero=152, anno=2006, articolo=192)
 dettaglio_atto(nome_codice="testo unico successioni", articolo=48, data_vigenza="2024-01-02")
                                                                  → art. 48 TUS vigente al 02/01/2024
@@ -134,12 +139,24 @@ dettaglio_atto(nome_codice="testo unico successioni", articolo=48, data_vigenza=
   caratteri; chiave sbagliata o assente → 404, mai 401), salute `/healthz`, porta `PORT`
   (predefinita 8000). Senza `MCP_URL_TOKEN` l'endpoint è `/mcp` e resta aperto: solo per le prove.
   Un header `MCP-Protocol-Version` che l'SDK non conosce (es. `2026-07-28` dei client Claude
-  recenti) viene riportato all'ultima versione supportata. Test: `npm run test-http`, senza rete.
+  recenti) viene riportato all'ultima versione supportata. Per gli avvisi GHSA-f897-62hf-6gxq e
+  GHSA-46jr-4wx8-v453 dell'SDK (1.32.2) il corpo di una richiesta ha un tetto di 256 KiB (oltre:
+  413) e gli argomenti di una chiamata al massimo 100 elementi (`maxToolInputElements`): l'SDK
+  da solo non li applica, perché il corpo lo legge il server e l'opzione è spenta per default.
+  Test: `npm run test-http`, senza rete.
   Fino alla 1.4.1 il server in rete passava da supergateway, una sessione e un processo `node`
   per client: vedi la storia del Dockerfile.
-- I log vengono scritti su `stderr` (non interferiscono con il protocollo MCP)
+- I log vengono scritti su `stderr` (non interferiscono con il protocollo MCP) e non contengono le
+  parole cercate dall'utente (`testoRicerca` e `titoloRicerca` diventano `[omesso]`): possono
+  contenere nomi o fatti di una pratica
+- La versione del server si scrive solo in `package.json`: il server la legge da lì
+  (initialize, `/healthz`, log di avvio)
+- Il Dockerfile costruisce in due stadi su Node 22 e l'immagine finale gira come utente `node`,
+  non root: il server non scrive su disco
 - `dettaglio_atto` gestisce anche i **testi unici e i codici approvati con decreto** (codice civile, penale, procedura civile/penale, c.p.a., TULPS, legge fallimentare, ecc.): i loro articoli stanno negli **allegati** dell'atto (`flagTipoArticolo` dell'API: 0 = corpo, N = allegato N-esimo) e vengono cercati automaticamente in corpo e allegati 1–3. Il **codice civile** è l'allegato 2 del R.D. 262/1942 (l'allegato 1 sono le preleggi); il **c.p.a.** è l'allegato 2 del D.Lgs. 104/2010.
 - Gli articoli con estensione (`-bis`, `-ter`, … fino a `-vicies`) si recuperano con `articolo=N` + `estensione` (campo `sottoArticolo` dell'API: 2 = bis, 3 = ter, …).
+- Gli **articoli decimali** (270-quinquies.1, 452-bis.1, 601.1 c.p.; 25-octies.1 D.Lgs. 231/2001, …) si recuperano con `decimale=N`, oppure con il decimale in coda all'estensione (`estensione="quinquies.1"`). L'API li individua col campo `sottoArticolo1`, non documentato: 10 = articolo base, 20 = `.1`, 30 = `.2`, … (la numerazione dei link `caricaArticolo` del sito; i valori 1, 2, … danno 404); un decimale senza estensione va con `sottoArticolo` 1. Verificato sull'API l'8/11/2026 e l'11/12/2026.
+- Un **articolo più lungo del tetto di dimensione** (es. art. 9 D.Lgs. 47/2026: ~37.000 caratteri di testo e ~15.500 di «Note all'art.») arriva **diviso in parti**: la risposta dice «parte 1 di N» e come chiedere il seguito (`parte=2`, `3`, …). Il taglio cade preferibilmente all'inizio delle «Note all'art.» della Gazzetta, poi a fine riga (fine di un comma o di una lettera); ogni parte ripete intestazione, riga di vigenza e avvisi. Le parti sono le stesse da qualunque via si chieda l'articolo: la vista di default dà la parte 1 dell'art. 1 e rimanda ad `articolo=1` (più `allegato=1` per un testo unico) per il seguito. Per questo il tetto delle parti conta solo l'intestazione dell'atto e la riga di vigenza; ciò che cambia con la via (corpo normativo, rinvii in coda, istruzioni per il seguito) o da una chiamata all'altra (il motivo di un avviso sulla vigenza) sta in riserve fisse. `note=false` esclude quelle note (blocco `note-akn` dell'HTML), anche con `testo_completo`.
 
 ### Vigenza: il testo a una data passata
 
@@ -166,9 +183,14 @@ quello vigente oggi. Verificato sull'API il 16/11/2026:
   La forma canonica `urn:nir:presidente.repubblica:decreto:…` è rifiutata (HTTP
   400, codice 1003), come la forma `AAAA;numero` indicata dalla documentazione.
   Allegato `:N` (lo stesso N di `flagTipoArticolo`), estensione attaccata al
-  numero (`~art163bis`), Costituzione `urn:nir:stato:costituzione:1947-12-27`
-  senza numero. I regi decreti-legge danno «atto non trovato» in tutte le forme
-  provate: per loro c'è solo l'avviso.
+  numero (`~art163bis`), decimale in coda (`~art270quinquies.1`, verificato
+  l'11/12/2026), Costituzione `urn:nir:stato:costituzione:1947-12-27` senza
+  numero. I regi decreti-legge danno «atto non trovato» in tutte le forme
+  provate: per loro c'è solo l'avviso. Un decimale senza estensione no: con
+  `~art601.1` Normattiva restituisce sempre l'art. 601, anche alle date in cui
+  il 601.1 è in vigore (verificato al 01/08/2026; il 601.1 c'è dal 16/07/2026).
+  Per questi articoli il server non chiede la versione storica: il testo di oggi
+  esce con l'avviso e il motivo, senza link.
 
 Come si comporta `dettaglio_atto` con `data_vigenza`:
 
@@ -183,7 +205,8 @@ Come si comporta `dettaglio_atto` con `data_vigenza`:
   ESISTENTE O VIGENTE» e il server lo dice, senza il testo di oggi;
 - se la versione storica non arriva (URN non componibile o non riconosciuta,
   errore persistente, tempo esaurito, blocco anti-bot, oppure per URN arriva un
-  altro articolo: numero ed estensione si confrontano con quelli chiesti), il
+  altro articolo: numero, estensione e decimale si confrontano con quelli
+  chiesti, e in quel caso il link della URN non si propone), il
   testo di oggi esce con l'avviso
   **"TESTO NON VIGENTE ALLA DATA RICHIESTA"** in testa e in fondo, le date della
   versione restituita, il motivo e il link per verificare. Se Normattiva non
@@ -210,9 +233,18 @@ rinvio a `dettaglio_atto` nei risultati porta con sé la data.
 
 Test: `npm run test-guasti` simula una risposta che ignora la data (avviso), la
 versione storica per URN, la data già compresa nella versione di oggi,
-l'articolo non ancora in vigore, la URN con due atti e `testo_completo`;
+l'articolo non ancora in vigore, la URN con due atti, `testo_completo`, i
+decimali (col decimale nella URN, senza URN per il 601.1) e gli articoli lunghi
+letti parte per parte seguendo le istruzioni della risposta;
 `npm run smoke` prova contro l'API reale TUS art. 48 e D.P.R. 131/1986 art. 48 al
-2024-01-02, c.p.c. art. 163-bis al 2022-01-01 e 183-bis al 2000-01-01;
+2024-01-02, c.p.c. art. 163-bis al 2022-01-01 e 183-bis al 2000-01-01, e per i
+decimali D.Lgs. 231/2001 art. 25-octies.1 al 2022-06-01 e c.p. art. 270-quinquies.1
+al 2010 (non ancora in vigore). Questi casi passano con l'avviso solo se il
+testo storico è mancato per un guasto passeggero (errore temporaneo, blocco
+anti-bot, tempo esaurito): con un altro motivo, come «un altro articolo» per
+URN, l'API è cambiata e lo smoke fallisce. `npm run smoke -- decimale parti`
+lancia solo i casi il cui nome contiene una delle parole, per provare con poche
+chiamate;
 `npm run valida-corpi` controlla ogni settimana che la URN di ogni voce della
 tabella sia riconosciuta.
 
@@ -224,8 +256,9 @@ del contenuto. Il server previene entrambi i casi:
 
 - **Tetto di dimensione (40.000 caratteri).** Oltre la soglia la risposta viene
   troncata sul confine dell'ultimo articolo completo, con una nota esplicita su
-  come restringere la richiesta. Il tetto si regola con la variabile d'ambiente
-  `NORMATTIVA_MAX_RISPOSTA_CHAR`.
+  come restringere la richiesta. Un singolo articolo più lungo non si tronca:
+  arriva diviso in parti (`parte`). Il tetto si regola con la variabile
+  d'ambiente `NORMATTIVA_MAX_RISPOSTA_CHAR`.
 
   Il limite vero del client è in **token**, non in caratteri, e il testo
   giuridico italiano tokenizza molto peggio dell'inglese: su un client con
@@ -236,7 +269,9 @@ del contenuto. Il server previene entrambi i casi:
 - **Budget di tempo (40 s per chiamata).** `testo_completo` incatena fino a 40
   richieste HTTP: allo scadere del budget il server restituisce il testo raccolto
   fino a quel momento, **dichiarandolo parziale**, invece di far scadere il
-  connettore.
+  connettore. Dalla 1.7.0 il budget vale anche per le ricerche e per
+  `atti_aggiornati`, ripieghi della denominazione compresi (prima: 2 tentativi
+  da 30 s per ricerca, oltre il minuto con un ripiego).
 - **Paginazione di `atti_aggiornati` applicata dal server.** L'endpoint
   `/ricerca/aggiornati` di Normattiva ignora la paginazione richiesta e
   restituisce sempre l'intero periodo (una finestra di 7 mesi produce ~243.000
@@ -282,9 +317,10 @@ guasto ha il corpo generico. Quindi:
   con lo stesso numero di un allegato.
 - **I 404 non vanno in cache** (solo le risposte 200 complete): altrimenti un
   falso "non trovato" resta attaccato all'articolo per tutta la sessione.
-- **Date controllate prima della richiesta**: una data malformata riceve da
-  Normattiva lo stesso errore generico del guasto. Il server accetta
-  `AAAA-MM-GG` e converte `gg/mm/aaaa`; il resto è un errore di parametro.
+- **Date controllate prima della richiesta**, `atti_aggiornati` compreso: una
+  data malformata riceve da Normattiva lo stesso errore generico del guasto. Il
+  server accetta `AAAA-MM-GG` e converte `gg/mm/aaaa`; il resto è un errore di
+  parametro.
 - **`testo_completo`** chiude l'atto solo su un 404 specifico. Un articolo che
   non arriva nemmeno ritentando non tronca il testo: gli articoli successivi
   restano e il buco è dichiarato. Blocco anti-bot e budget di tempo fermano la
