@@ -308,6 +308,11 @@ guasto ha il corpo generico. Quindi:
   temporanei: fino a 6 richieste per articolo (0,5 → 1 → 2 s, con jitter),
   annotate su `stderr`. Contro l'anti-bot un solo ritentativo, poi il server si
   ferma e invita ad aspettare: insistere prolunga il blocco.
+- **Errori lenti**: un 500 generico che arriva dopo molti secondi non è il guasto
+  intermittente, è un testo che Normattiva non riesce a preparare (L. 296/2006,
+  art. 1: verificato il 25/12/2026). Dopo due il server si ferma e lo dice.
+- **Link al sito ufficiale**: quando il testo di un atto non arriva, l'errore porta
+  il link all'atto su normattiva.it, che spesso risponde anche se l'API no.
 - **"Non trovato" solo con una risposta certa**: il 404 specifico, oppure, per i
   codici principali (Costituzione, c.c., c.p., c.p.c., c.p.p.), un numero oltre
   l'ultimo articolo. Se Normattiva non risponde, il messaggio è "errore
