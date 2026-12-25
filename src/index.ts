@@ -442,6 +442,17 @@ function attesaBackoff(n: number, status: number): number {
 // farebbe in tempo a rispondere.
 const MIN_RICHIESTA_MS = 500;
 
+// I guasti intermittenti rispondono in pochi decimi di secondo. Un 500 generico
+// che arriva dopo molti secondi è un'altra cosa: Normattiva non riesce a
+// preparare quel testo (L. 296/2006, art. 1: ~12 s e poi 500, a ogni richiesta,
+// verificato il 25/12/2026). Sei tentativi occupavano tutto il tempo a
+// disposizione per niente: dopo due ci si ferma. NORMATTIVA_LENTO_MS serve solo ai test.
+const ERRORE_LENTO_MS = (() => {
+  const v = Number(process.env.NORMATTIVA_LENTO_MS);
+  return Number.isFinite(v) && v > 0 ? v : 8_000;
+})();
+const TENTATIVI_LENTI = 2;
+
 /** Riconosce il corpo dell'errore generico dell'API (vedi sopra). */
 function erroreGenerico(data: any): boolean {
   if (!data || typeof data !== "object") return false;
@@ -506,6 +517,8 @@ type EsitoApi = {
   classe: Classe;
   tentativi: number;
   scaduto?: boolean;
+  /** 500 generico arrivato dopo molti secondi: insistere non serve (vedi ERRORE_LENTO_MS). */
+  lento?: boolean;
 };
 
 type OpzioniRetry = {
@@ -588,17 +601,25 @@ async function apiPostStatus(endpoint: string, body: unknown, opz: OpzioniRetry 
     console.error(`[Normattiva MCP] ${endpoint} ${corpoPerLog(body)}: ${descriviEsito(e)} — ${coda}`);
   // Esito se il budget è finito prima ancora di cominciare.
   let esito: EsitoApi = { status: 0, data: "tempo a disposizione esaurito", classe: "transitorio", tentativi: 0, scaduto: true };
+  let lenti = 0;
   for (let n = 1; n <= max; n++) {
     const resto = opz.scadenza == null ? FETCH_TIMEOUT_MS : opz.scadenza - Date.now();
     if (resto < MIN_RICHIESTA_MS) {
       esito = { ...esito, scaduto: true };
       break;
     }
+    const t0 = Date.now();
     esito = { ...(await postUnaVolta(endpoint, body, Math.min(FETCH_TIMEOUT_MS, resto))), tentativi: n };
+    if (esito.status === 500 && esito.classe === "transitorio" && Date.now() - t0 >= ERRORE_LENTO_MS) lenti++;
     if (esito.classe !== "transitorio" && esito.classe !== "bloccato") break;
     const limite = esito.classe === "bloccato" ? Math.min(max, 2) : max;
     if (n >= limite) {
       if (max > 1) log(esito, `tentativi esauriti (${n}/${limite})`);
+      break;
+    }
+    if (lenti >= TENTATIVI_LENTI) {
+      esito.lento = true;
+      log(esito, `tentativo ${n}/${limite}, errore lento ripetuto: mi fermo`);
       break;
     }
     const pausa = attesaBackoff(n, esito.status);
@@ -621,6 +642,7 @@ type ErroreApi = {
   dettaglio: string;
   tentativi: number;
   scaduto?: boolean;
+  lento?: boolean;
 };
 
 /** Il budget di tempo è finito prima di poter interrogare Normattiva. */
@@ -629,7 +651,7 @@ const TEMPO_ESAURITO: ErroreApi = { classe: "transitorio", status: 0, dettaglio:
 /** Esito non riuscito come ErroreApi ("assente" e "atto", fuori dal loro contesto, sono permanenti). */
 function comeErrore(e: EsitoApi): ErroreApi {
   const classe = e.classe === "transitorio" || e.classe === "bloccato" ? e.classe : "permanente";
-  return { classe, status: e.status, dettaglio: descriviEsito(e), tentativi: e.tentativi, scaduto: e.scaduto };
+  return { classe, status: e.status, dettaglio: descriviEsito(e), tentativi: e.tentativi, scaduto: e.scaduto, lento: e.lento };
 }
 
 /**
@@ -637,10 +659,13 @@ function comeErrore(e: EsitoApi): ErroreApi {
  * legge deve capire se riprovare, aspettare o correggere la richiesta, e che un
  * errore di Normattiva non dice nulla sull'esistenza del testo. `fallito` è la
  * frase su cosa non è riuscito; `esistenza` sostituisce quella standard.
+ * `dove`: il link all'atto sul sito ufficiale, che spesso risponde anche quando
+ * l'API no.
  */
-function spiegaErrore(e: ErroreApi, fallito: string, esistenza = "NON indica che il testo non esista."): string {
+function spiegaErrore(e: ErroreApi, fallito: string, esistenza = "NON indica che il testo non esista.", dove?: string): string {
+  const sito = dove ? ` Intanto l'utente può leggere l'atto sul sito ufficiale: ${dove}` : "";
   if (e.classe === "bloccato") {
-    return `⚠️ Normattiva sta bloccando temporaneamente le richieste di questo server (${e.dettaglio}, protezione anti-bot): ${fallito}. ${esistenza} Attendi almeno mezzo minuto prima di riprovare ed evita richieste ravvicinate o in parallelo; se il blocco persiste, dichiara all'utente che il testo non è stato recuperato, senza citarlo a memoria.`;
+    return `⚠️ Normattiva sta bloccando temporaneamente le richieste di questo server (${e.dettaglio}, protezione anti-bot): ${fallito}. ${esistenza} Attendi almeno mezzo minuto prima di riprovare ed evita richieste ravvicinate o in parallelo; se il blocco persiste, dichiara all'utente che il testo non è stato recuperato, senza citarlo a memoria.${sito}`;
   }
   if (e.classe === "permanente") {
     return `Errore di Normattiva (${e.dettaglio}): ${fallito}. Ritentare non cambia l'esito: verifica i parametri della richiesta.`;
@@ -648,8 +673,11 @@ function spiegaErrore(e: ErroreApi, fallito: string, esistenza = "NON indica che
   if (e.tentativi === 0) {
     return `⚠️ Tempo esaurito: ${fallito}, perché le richieste precedenti a Normattiva hanno occupato tutto il tempo a disposizione. ${esistenza} Riprova.`;
   }
+  if (e.lento) {
+    return `⚠️ Normattiva non riesce a fornire questo testo: ${fallito} (${e.dettaglio}, dopo molti secondi e ${e.tentativi} tentativi). ${esistenza} Di solito succede con articoli lunghissimi, come l'art. 1 di alcune leggi finanziarie: ripetere subito la richiesta non serve. Dichiara all'utente che il testo non è stato recuperato, senza citarlo a memoria.${sito}`;
+  }
   const quanti = `dopo ${e.tentativi} ${e.tentativi === 1 ? "tentativo" : "tentativi"}${e.scaduto ? ", poi il tempo a disposizione è finito" : ""}`;
-  return `⚠️ Errore temporaneo di Normattiva: ${fallito} (${e.dettaglio}, ${quanti}). ${esistenza} Riprova tra qualche secondo: gli errori di Normattiva sono intermittenti e un nuovo tentativo spesso riesce. Se l'errore persiste, dichiara all'utente che il testo non è stato recuperato, senza citarlo a memoria.`;
+  return `⚠️ Errore temporaneo di Normattiva: ${fallito} (${e.dettaglio}, ${quanti}). ${esistenza} Riprova tra qualche secondo: gli errori di Normattiva sono intermittenti e un nuovo tentativo spesso riesce. Se l'errore persiste, dichiara all'utente che il testo non è stato recuperato, senza citarlo a memoria.${sito}`;
 }
 
 type ArticoloResult =
@@ -1230,6 +1258,10 @@ function urnArticolo(atto: any, flag: number, rif: RifArticolo): string | null {
   if (!base || est == null) return null;
   return `${base}${flag > 0 ? `:${flag}` : ""}~art${rif.n}${est}${rif.decimale != null ? `.${rif.decimale}` : ""}`;
 }
+
+/** L'atto intero sul sito ufficiale: bastano i riferimenti dell'API, senza conoscere la URN. */
+const linkAtto = (codiceRedazionale: string, dataGU: string) =>
+  `https://www.normattiva.it/atto/caricaDettaglioAtto?atto.dataPubblicazioneGazzetta=${encodeURIComponent(dataGU)}&atto.codiceRedazionale=${encodeURIComponent(codiceRedazionale)}`;
 
 const linkNormattiva = (urn: string) => `https://www.normattiva.it/uri-res/N2Ls?${urn}`;
 
@@ -2275,9 +2307,9 @@ server.tool(
           // Numerazione nota (codici principali): anche senza risposta si sa se l'articolo esiste.
           if (r.res.classe === "transitorio" && ultimo != null) {
             if (articolo > ultimo) return bad(`Articolo ${etichettaArt} non trovato ${dove}.${oltreNumerazione} Verifica il numero.`);
-            return bad(spiegaErrore(r.res, fallito, `L'art. ${articolo} ESISTE (il ${corpoSezione!.nome} va dall'art. 1 all'art. ${ultimo}, abrogati compresi): è un disservizio di Normattiva, non un problema del riferimento.`));
+            return bad(spiegaErrore(r.res, fallito, `L'art. ${articolo} ESISTE (il ${corpoSezione!.nome} va dall'art. 1 all'art. ${ultimo}, abrogati compresi): è un disservizio di Normattiva, non un problema del riferimento.`, linkAtto(cr, dg)));
           }
-          return bad(spiegaErrore(r.res, fallito, "NON indica che l'articolo non esista."));
+          return bad(spiegaErrore(r.res, fallito, "NON indica che l'articolo non esista.", linkAtto(cr, dg)));
         }
         if (r.res.kind === "empty") {
           return vuoto(r.atto, r.flagUsato, rifArt, etichettaArt,
@@ -2295,7 +2327,7 @@ server.tool(
       const senzaArticoli = async () => {
         const bare = await fetchDettaglioArticolo(baseBody, undefined, 0, undefined, { tentativi: 3, scadenza });
         if (bare.atto) return out(`${formatIntestazioneAtto(bare.atto, cr, dg)}\n\n(Nessun testo di articolo disponibile per questo atto.)${notaDataNonApplicata}`);
-        if (bare.res.kind === "error") return bad(spiegaErrore(bare.res, `il testo ${diAtto} non è stato recuperato`, "NON indica che l'atto non abbia testo."));
+        if (bare.res.kind === "error") return bad(spiegaErrore(bare.res, `il testo ${diAtto} non è stato recuperato`, "NON indica che l'atto non abbia testo.", linkAtto(cr, dg)));
         if (bare.res.kind === "atto") return attoNonTrovato();
         return bad(`Normattiva non restituisce articoli ${diAtto}: l'art. 1 non c'è né nel corpo dell'atto né nell'allegato 1. Se l'atto ha più allegati, prova con \`allegato=2\`.`);
       };
@@ -2312,7 +2344,7 @@ server.tool(
         const certa = (w: Scansione) => w.motivo === "fine" && w.mancanti.length === 0;
         // Nessun articolo letto, senza certezze: atto non riconosciuto, errore o tempo scaduto.
         const nienteLetto = (w: Scansione) =>
-          w.motivo === "atto" ? attoNonTrovato() : bad(spiegaErrore(w.errore ?? TEMPO_ESAURITO, `il testo ${diAtto} non è stato recuperato`));
+          w.motivo === "atto" ? attoNonTrovato() : bad(spiegaErrore(w.errore ?? TEMPO_ESAURITO, `il testo ${diAtto} non è stato recuperato`, undefined, linkAtto(cr, dg)));
 
         // Sezione fissata (nome_codice o allegato esplicito): scorri solo quella.
         if (flagFisso != null) {
@@ -2387,12 +2419,12 @@ server.tool(
         if (a1f.res.kind === "atto") return attoNonTrovato();
         if (a1f.res.kind === "assente") return sezioneInesistente();
         return bad(spiegaErrore(a1f.res, `l'art. 1 ${diAtto} non è stato recuperato`,
-          corpoSezione ? "L'art. 1 esiste: è un disservizio di Normattiva, NON indica che il testo manchi." : undefined));
+          corpoSezione ? "L'art. 1 esiste: è un disservizio di Normattiva, NON indica che il testo manchi." : undefined, linkAtto(cr, dg)));
       }
       const a1 = await fetchDettaglioArticolo(baseBody, 1, 0, undefined, tentativiArt1);
       if (a1.res.kind === "atto") return attoNonTrovato();
       if (a1.res.kind === "error") {
-        return bad(spiegaErrore(a1.res, `l'atto ${cr} (dataGU ${dg}) non è stato recuperato`, "NON indica che l'atto non esista."));
+        return bad(spiegaErrore(a1.res, `l'atto ${cr} (dataGU ${dg}) non è stato recuperato`, "NON indica che l'atto non esista.", linkAtto(cr, dg)));
       }
       if (a1.res.kind === "empty") {
         return vuoto(a1.atto, 0, { n: 1 }, "1",
@@ -2420,7 +2452,7 @@ server.tool(
         }
         if (a1.res.kind === "assente") {
           if (alleg1.res.kind === "error") {
-            return bad(spiegaErrore(alleg1.res, `il testo ${diAtto} non è stato recuperato`, "NON indica che l'atto non abbia testo."));
+            return bad(spiegaErrore(alleg1.res, `il testo ${diAtto} non è stato recuperato`, "NON indica che l'atto non abbia testo.", linkAtto(cr, dg)));
           }
           if (alleg1.res.kind === "atto") return attoNonTrovato();
           return senzaArticoli();

@@ -184,6 +184,10 @@ const server = http.createServer((req, res) => {
       r = { status: 404, body: { message: "rotta sconosciuta al finto Normattiva" } };
     }
     if (typeof r === "function") r = r(body);
+    if (r.lenta) {
+      setTimeout(() => { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify(GEN)); }, r.lenta);
+      return;
+    }
     if (r.sospesa) {
       sospese.add(res);
       res.on("close", () => sospese.delete(res));
@@ -247,6 +251,9 @@ async function main() {
   verifica("c.c. 1218 sempre in errore → 'errore temporaneo' ed 'ESISTE', mai 'verifica il numero'",
     r.errore && r.testo.includes("Errore temporaneo di Normattiva") && r.testo.includes("ESISTE") && !/verifica il numero/i.test(r.testo), corto(r));
   verifica("c.c. 1218: 6 richieste (ritentativi)", conta(k(CC, 1218, 2)) === 6, `${conta(k(CC, 1218, 2))} chiamate`);
+
+  verifica("c.c. 1218 in errore → link all'atto sul sito ufficiale",
+    r.testo.includes("https://www.normattiva.it/atto/caricaDettaglioAtto?atto.dataPubblicazioneGazzetta=1942-04-04&atto.codiceRedazionale=042U0262"), r.testo.slice(-200));
 
   // Nessun 404 in cache: se Normattiva si riprende, la stessa sessione lo vede subito.
   imposta(k(CC, 1218, 2), artAllegato(1218, "Il debitore che non esegue esattamente"));
@@ -903,6 +910,18 @@ async function main() {
     righe.includes("/ricerca/semplice") && righe.includes("/ricerca/avanzata") && righe.includes("[omesso]") &&
       !/Rossiniani|Verdelli|eredit/.test(righe), righe.slice(0, 600));
   await conLog.client.close();
+
+  // --- Errore lento (L. 296/2006, art. 1: 500 dopo ~12 s, ogni volta) ---------------
+  const lento = await avvia(porta, { NORMATTIVA_LENTO_MS: "100" });
+  imposta(k("TEST0296", 1, 0), { lenta: 250 });
+  r = await lento.chiama({ codice_redazionale: "TEST0296", data_gu: "2006-12-27", articolo: 1 });
+  verifica("500 lento ripetuto → 2 richieste e non 6, niente «riprova tra qualche secondo», link al sito",
+    r.errore && conta(k("TEST0296", 1, 0)) === 2 && r.testo.includes("non riesce a fornire questo testo") && !r.testo.includes("Riprova tra qualche secondo") &&
+      r.testo.includes("atto.codiceRedazionale=TEST0296"), `${conta(k("TEST0296", 1, 0))} chiamate: ${corto(r)}`);
+  imposta(k("TEST0297", 1, 0), { lenta: 250 }, artAkn(1, "testo arrivato al secondo tentativo"));
+  r = await lento.chiama({ codice_redazionale: "TEST0297", data_gu: "2006-12-27", articolo: 1 });
+  verifica("un solo 500 lento → si ritenta", !r.errore && r.testo.includes("al secondo tentativo"), corto(r));
+  await lento.client.close();
 
   // --- Budget di tempo, con un server dal budget corto (2 s) ---------------------
   const breve = await avvia(porta, { NORMATTIVA_BUDGET_MS: "2000" });
